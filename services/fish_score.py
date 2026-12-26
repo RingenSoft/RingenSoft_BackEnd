@@ -11,8 +11,14 @@ from services.weather_service import obtener_condiciones_mar
 
 logger = logging.getLogger(__name__)
 
-# Cuántos puntos consultar en paralelo — ERDDAP tolera 16 sin throttling
-BATCH_SIZE = 16
+# Peso de cada factor. En pota y perico (oceánicas) la clorofila superficial predice poco
+# y manda la temperatura.
+PESOS = {"clorofila": 0.35, "temperatura": 0.25, "clima": 0.20, "distancia": 0.20}
+PESOS_OCEANICAS = {"clorofila": 0.10, "temperatura": 0.50, "clima": 0.20, "distancia": 0.20}
+
+
+def pesos_de(especie: str) -> dict:
+    return PESOS_OCEANICAS if especie.upper() in ("POTA", "PERICO") else PESOS
 
 
 async def calcular_fish_score_punto(
@@ -22,8 +28,7 @@ async def calcular_fish_score_punto(
 ) -> dict:
     """
     Calcula FishScore 0-100 para un punto usando datos reales de satélite.
-    Formula:
-      FishScore = Chla(35%) + SST(25%) + Clima(20%) + Distancia(20%)
+    Los pesos dependen de la especie (ver PESOS).
     """
     lat, lon = punto["lat"], punto["lon"]
 
@@ -46,11 +51,12 @@ async def calcular_fish_score_punto(
     score_dist  = _score_distancia(punto.get("distancia_km", 999))
 
     # FishScore ponderado
+    p = pesos_de(especie)
     fish_score = round(
-        score_chla  * 0.35 +
-        score_temp  * 0.25 +
-        score_clima * 0.20 +
-        score_dist  * 0.20,
+        score_chla  * p["clorofila"] +
+        score_temp  * p["temperatura"] +
+        score_clima * p["clima"] +
+        score_dist  * p["distancia"],
         1
     )
 
@@ -74,32 +80,23 @@ async def calcular_scores_zona(
     lon_centro: float,
 ) -> list[dict]:
     """
-    Calcula FishScore para una lista de puntos en batches paralelos.
+    Calcula FishScore para una lista de puntos en paralelo.
     Retorna lista ordenada de mayor a menor FishScore.
     """
     # Un solo fetch de clima para el centro de la zona (ahorra llamadas API)
     clima_base = await obtener_condiciones_mar(lat_centro, lon_centro)
 
+    # Los datos satelitales salen de mapas en memoria: no hay peticiones por punto
+    batch_result = await asyncio.gather(
+        *[calcular_fish_score_punto(p, especie, clima_base) for p in puntos],
+        return_exceptions=True,
+    )
     resultados = []
-    total = len(puntos)
-
-    for i in range(0, total, BATCH_SIZE):
-        batch = puntos[i:i + BATCH_SIZE]
-        tareas = [
-            calcular_fish_score_punto(p, especie, clima_base)
-            for p in batch
-        ]
-        batch_result = await asyncio.gather(*tareas, return_exceptions=True)
-
-        for r in batch_result:
-            if isinstance(r, Exception):
-                logger.warning("Error calculando FishScore para un punto del batch: %s", r)
-                continue
-            resultados.append(r)
-
-        # Pausa breve entre batches para no saturar ERDDAP
-        if i + BATCH_SIZE < total:
-            await asyncio.sleep(0.3)
+    for r in batch_result:
+        if isinstance(r, Exception):
+            logger.warning("Error calculando FishScore para un punto: %s", r)
+            continue
+        resultados.append(r)
 
     # Ordenar por FishScore descendente
     resultados.sort(key=lambda x: x["fish_score"], reverse=True)
@@ -111,8 +108,11 @@ def _score_clima(clima: dict) -> float:
     Score de clima 0-100.
     Penaliza olas altas y viento fuerte.
     """
-    olas  = clima.get("mar", {}).get("altura_olas_m", 0)
-    viento = clima.get("viento", {}).get("velocidad_kmh", 0)
+    olas  = clima.get("mar", {}).get("altura_olas_m")
+    viento = clima.get("viento", {}).get("velocidad_kmh")
+
+    if olas is None or viento is None:
+        return 0.0   # sin datos no se premia la zona
 
     if olas >= 3.0 or viento >= 60:
         return 0.0

@@ -1,0 +1,176 @@
+"""Permisos y SOS contra un PostgreSQL real. Se omiten si no hay DATABASE_URL."""
+import os
+import uuid
+
+import pytest
+
+if not os.getenv("DATABASE_URL"):
+    pytest.skip("requiere DATABASE_URL", allow_module_level=True)
+
+from fastapi.testclient import TestClient
+
+import main
+from api import routes_v2
+
+
+@pytest.fixture(scope="module")
+def api():
+    async def sin_precarga():
+        return None
+    main.precargar_mapas = sin_precarga
+
+    # Mar en calma y puntajes fijos: las pruebas no dependen de internet
+    async def clima(lat, lon):
+        return {"navegacion_segura": True, "alerta": {"nivel": "VERDE"},
+                "mar": {"altura_olas_m": 1.0}, "viento": {"velocidad_kmh": 10.0}}
+    async def puntajes(puntos, especie, lat, lon):
+        return [{**p, "fish_score": 80 - p["distancia_km"] / 10, "clorofila": 1.0, "temperatura_c": 20.0} for p in puntos]
+    async def sin_corrientes(puntos):
+        return {}
+    routes_v2.obtener_condiciones_mar = clima
+    routes_v2.calcular_scores_zona = puntajes
+    routes_v2.obtener_corrientes = sin_corrientes
+    routes_v2.limiter.enabled = False
+    with TestClient(main.app, base_url="http://test/api/v2") as c:
+        yield c
+
+
+@pytest.fixture(scope="module")
+def usuarios(api):
+    def crear():
+        r = api.post("auth/registro", json={
+            "username": uuid.uuid4().hex, "password": "clave-prueba", "nombre_completo": "Prueba"})
+        assert r.status_code == 200, r.text
+        return {"Authorization": f"Bearer {r.json()['access_token']}"}
+    return crear(), crear()
+
+
+def test_un_usuario_no_accede_a_rutas_ajenas(api, usuarios):
+    ana, beto = usuarios
+    barco = api.post("embarcaciones", headers=ana, json={"nombre": "B", "capacidad_bodega": 10}).json()["id_embarcacion"]
+    assert api.post("ruta-optima", headers=ana, json={
+        "id_puerto": "CHIMBOTE", "especie": "PERICO", "fecha": "2026-12-26", "id_embarcacion": barco,
+    }).json()["status"] == "OK"
+    ruta = api.get("historial", headers=ana).json()["rutas"][0]["id"]
+    regreso = {"especie": "PERICO", "kilos": 2000, "id_ruta": ruta}
+
+    assert api.get("historial", headers=beto).json()["total"] == 0
+    assert api.get("estadisticas", headers=beto).json()["total"] == 0
+    assert api.post("bitacora", headers=beto, json=regreso).status_code == 404
+    assert api.post("bitacora", headers=beto, json={**regreso, "id_ruta": None, "id_embarcacion": barco}).status_code == 404
+
+    # Registrar el regreso cierra la ruta, repetirlo lo corrige y borrarlo la deja pendiente otra vez
+    assert api.post("bitacora", headers=ana, json={**regreso, "kilos": 1000, "notas": "n"}).status_code == 200
+    entrada = api.post("bitacora", headers=ana, json=regreso)
+    assert entrada.status_code == 200
+    [guardada] = api.get("bitacora", headers=ana).json()["capturas"]
+    assert (guardada["kilos"], guardada["notas"], guardada["id_ruta"]) == (2000, "n", ruta)
+    assert api.get("historial", headers=ana).json()["rutas"][0]["captura_real"] == 2
+    assert api.get("historial/pendientes", headers=ana).json()["total"] == 0
+    api.delete(f"bitacora/{entrada.json()['id']}", headers=ana)
+    assert api.get("historial/pendientes", headers=ana).json()["total"] == 1
+
+
+RUTA = {"id_puerto": "CHIMBOTE", "fecha": "2026-12-26"}
+
+
+@pytest.mark.parametrize("ruta", ["ruta-optima", "rutas-comparadas"])
+def test_no_se_calcula_ruta_en_veda(api, ruta):
+    r = api.post(ruta, json={**RUTA, "especie": "ANCHOVETA", "capacidad_bodega": 200}).json()
+    assert r["status"] == "VEDA" and r["temporada"]["norma"] == "RM 00285-2026-PRODUCE"
+
+
+def test_captura_estimada_sale_de_los_viajes_del_usuario(api, usuarios):
+    beto = usuarios[1]
+    pedir = lambda: api.post("rutas-comparadas", headers=beto, json={**RUTA, "especie": "JUREL"}).json()["rutas"][0]["captura"]
+    assert (pedir()["origen"], pedir()["tm"]) == ("SIN_DATOS", None)
+    for kilos in (1000, 2000, 3000):
+        api.post("bitacora", headers=beto, json={"especie": "JUREL", "kilos": kilos})
+    assert (pedir()["origen"], pedir()["tm"]) == ("TUS_VIAJES", 2)
+
+
+def test_flota_reparte_zonas_sin_repetir_y_respeta_la_veda(api, usuarios):
+    ana = usuarios[0]
+    ids = [
+        api.post("embarcaciones", headers=ana, json={"nombre": n, "capacidad_bodega": b}).json()["id_embarcacion"]
+        for n, b in (("Chico", 10), ("Mediano", 20), ("Industrial", 200))
+    ]
+    r = api.post("flota/optimizar", headers=ana, json={**RUTA, "especie": "ANCHOVETA", "id_embarcaciones": ids}).json()
+    por_nombre = {a["nombre"]: a for a in r["asignaciones"]}
+    assert por_nombre["Industrial"]["resultado"] is None and por_nombre["Industrial"]["temporada"]["en_veda"]
+    zonas = [
+        (n["lat"], n["lon"]) for a in ("Chico", "Mediano")
+        for n in por_nombre[a]["resultado"]["ruta"] if n["tipo"] == "ZONA_PESCA"
+    ]
+    assert len(zonas) == len(set(zonas)) == 10
+
+
+def test_avisos_exigen_telefono(api, usuarios):
+    beto = usuarios[1]
+    assert api.patch("perfil", headers=beto, json={"avisos_whatsapp": True}).status_code == 422
+    datos = {"avisos_whatsapp": True, "telefono": "999888777", "zona_habitual": "ILO"}
+    assert api.patch("perfil", headers=beto, json=datos).status_code == 200
+    assert api.get("perfil", headers=beto).json()["avisos_whatsapp"] is True
+
+
+def test_aviso_se_envia_una_vez_al_dia(api, usuarios, monkeypatch):
+    from services import avisos_service as av
+    intentos, telefono = [], f"9{uuid.uuid4().int % 10**8:08d}"
+    api.patch("perfil", headers=usuarios[1], json={"telefono": telefono})
+
+    def enviar(destino, _):   # a este usuario le falla el primer envío
+        if destino == telefono:
+            intentos.append(destino)
+        return destino != telefono or len(intentos) > 1
+
+    async def aviso(_):
+        return "Mañana buen mar"
+    monkeypatch.setattr(av, "aviso_de_manana", aviso)
+    monkeypatch.setattr(av, "enviar_alerta_whatsapp", enviar)
+    for _ in range(3):
+        api.portal.call(av.enviar_avisos_pendientes)
+    assert len(intentos) == 2   # el que falló y el que llegó; después ya no se repite
+
+
+def test_sos_informa_si_nadie_fue_notificado(api, usuarios):
+    r = api.post("sos", headers=usuarios[0], json={"lat": -9, "lon": -79}).json()
+    assert (r["whatsapp_enviado"], r["motivo"]) == (False, "SIN_CONTACTO")
+
+
+def test_foto_con_contenido_falso_se_rechaza(api, usuarios):
+    r = api.post("avistamientos/con-foto", headers=usuarios[0],
+                 data={"especie": "BONITO", "zona": "z", "descripcion": "d"},
+                 files={"foto": ("x.html", b"<script>1</script>", "image/jpeg")})
+    assert r.status_code == 400
+
+
+def test_onboarding_guarda_los_datos_que_envia_la_pantalla(api, usuarios):
+    datos = {"zona_habitual": "ILO", "tipo_pescador": "ARTESANAL", "anos_experiencia": 12}
+    assert api.post("onboarding/completar", headers=usuarios[0], json=datos).status_code == 200
+    perfil = api.get("perfil", headers=usuarios[0]).json()
+    assert {k: perfil[k] for k in datos} == datos
+    assert api.get("onboarding/estado", headers=usuarios[0]).json()["onboarding_completo"]
+
+
+def test_un_voto_por_usuario(api, usuarios):
+    ana, beto = usuarios
+    aviso = api.post("avistamientos", headers=ana, json={"especie": "BONITO", "zona": "z", "descripcion": "d"}).json()["id"]
+    codigos = [api.patch(f"avistamientos/{aviso}/votar", headers=u).status_code for u in (ana, beto, beto)]
+    assert codigos == [400, 200, 400]
+
+
+def test_datos_invalidos_se_rechazan(api, usuarios):
+    ana, _ = usuarios
+    plan = {"nombre_viaje": "v", "puerto_id": "ILO", "especie": "BONITO", "fecha_salida": "2020-01-01"}
+    assert api.post("planes", headers=ana, json=plan).status_code == 422
+    assert api.patch("perfil", headers=ana, json={"contacto_emergencia": "abc"}).status_code == 422
+    assert api.patch("perfil", headers=ana, json={"contacto_emergencia": "+51 911 222 333"}).status_code == 200
+    assert api.post("bitacora", headers=ana, json={"especie": "BONITO", "kilos": -3}).status_code == 422
+    assert api.post("bitacora", headers=ana, json={"especie": "BALLENA", "kilos": 3}).status_code == 400
+
+
+def test_solo_el_dueno_borra_su_bitacora(api, usuarios):
+    ana, beto = usuarios
+    entrada = api.post("bitacora", headers=ana, json={"especie": "BONITO", "kilos": 5}).json()["id"]
+    assert api.delete(f"bitacora/{entrada}", headers=beto).status_code == 404
+    assert api.delete(f"bitacora/{entrada}", headers=ana).status_code == 200

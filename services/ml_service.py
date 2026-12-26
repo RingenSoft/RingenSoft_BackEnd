@@ -21,11 +21,15 @@ MODEL_DIR  = Path(__file__).parent.parent / "ml_models"
 MODEL_PATH = MODEL_DIR / "fish_model.pkl"
 META_PATH  = MODEL_DIR / "fish_model_meta.json"
 
-# Mínimo de muestras para entrenar
-MIN_SAMPLES = 10
+# Mínimo de salidas con datos completos, y precisión mínima (validación cruzada) para usarlo
+MIN_SAMPLES = 50
+MIN_R2 = 0.2
 
 # Mapa de especies a número (encoding ordinal simple)
-ESPECIE_MAP = {"ANCHOVETA": 0, "BONITO": 1, "CABALLA": 2, "JUREL": 3}
+ESPECIE_MAP = {"ANCHOVETA": 0, "BONITO": 1, "CABALLA": 2, "JUREL": 3, "POTA": 4, "PERICO": 5}
+
+# Datos de la salida que el modelo necesita (sin valores de relleno)
+CAMPOS = ("fish_score", "clorofila", "temperatura", "olas", "viento", "distancia", "zonas", "especie")
 
 _model = None       # modelo cargado en memoria
 _model_meta = {}    # metadatos del último entrenamiento
@@ -70,13 +74,15 @@ def _features_to_vector(features: dict) -> list:
 
 def predecir_captura(features: dict) -> float | None:
     """
-    Predice captura_real_tm para una zona dada.
-    Retorna None si el modelo no está disponible (el llamador usa bins fijos como fallback).
+    Predice captura_real_tm de una salida completa.
+    Retorna None si no hay modelo, si no superó la validación o si faltan datos de la salida.
     """
     global _model
     if _model is None:
         _cargar_modelo()
-    if _model is None:
+    if _model is None or (_model_meta.get("r2_cv") or 0) < MIN_R2:
+        return None
+    if any(features.get(c) is None for c in CAMPOS):
         return None
     try:
         X = [_features_to_vector(features)]
@@ -99,12 +105,18 @@ async def entrenar_modelo(db) -> dict:
     result = await db.execute(
         select(HistorialRuta).where(HistorialRuta.captura_real_tm.isnot(None))
     )
-    registros = result.scalars().all()
+    registros = [
+        r for r in result.scalars().all()
+        if None not in (
+            r.fish_score_promedio, r.clorofila_promedio, r.temp_mar_c, r.condicion_olas_m,
+            r.condicion_viento, r.distancia_total_km, r.zonas_visitadas_num, r.especie_objetivo,
+        )
+    ]
 
     if len(registros) < MIN_SAMPLES:
         return {
             "ok": False,
-            "mensaje": f"Datos insuficientes. Se necesitan mínimo {MIN_SAMPLES} capturas reportadas, hay {len(registros)}.",
+            "mensaje": f"Datos insuficientes. Se necesitan mínimo {MIN_SAMPLES} salidas con captura reportada, hay {len(registros)}.",
             "samples": len(registros),
         }
 
@@ -113,14 +125,14 @@ async def entrenar_modelo(db) -> dict:
     for r in registros:
         mes = r.fecha_calculo.month if r.fecha_calculo else datetime.now().month
         features = {
-            "fish_score":  r.fish_score_promedio  or 50.0,
-            "clorofila":   r.clorofila_promedio    or 0.5,
-            "temperatura": r.temp_mar_c            or 17.0,
-            "olas":        r.condicion_olas_m       or 0.5,
-            "viento":      r.condicion_viento       or 15.0,
-            "distancia":   r.distancia_total_km    or 100.0,
-            "zonas":       r.zonas_visitadas_num    or 2.0,
-            "especie":     r.especie_objetivo       or "ANCHOVETA",
+            "fish_score":  r.fish_score_promedio,
+            "clorofila":   r.clorofila_promedio,
+            "temperatura": r.temp_mar_c,
+            "olas":        r.condicion_olas_m,
+            "viento":      r.condicion_viento,
+            "distancia":   r.distancia_total_km,
+            "zonas":       r.zonas_visitadas_num,
+            "especie":     r.especie_objetivo,
             "mes":         mes,
         }
         X.append(_features_to_vector(features))
@@ -142,11 +154,8 @@ async def entrenar_modelo(db) -> dict:
         )
         modelo.fit(X, y)
 
-        # Cross-validation R² (solo si hay suficientes datos)
-        r2 = None
-        if len(registros) >= 20:
-            scores = cross_val_score(modelo, X, y, cv=min(5, len(registros)//4), scoring="r2")
-            r2 = round(float(np.mean(scores)), 3)
+        # R² en datos que el modelo no vio: decide si se usa
+        r2 = round(float(np.mean(cross_val_score(modelo, X, y, cv=5, scoring="r2"))), 3)
 
         # Guardar modelo
         MODEL_DIR.mkdir(exist_ok=True)
@@ -170,7 +179,9 @@ async def entrenar_modelo(db) -> dict:
             "ok":      True,
             "samples": len(registros),
             "r2_cv":   r2,
-            "mensaje": f"Modelo entrenado con {len(registros)} muestras." + (f" R² = {r2}" if r2 else ""),
+            "mensaje": f"Modelo entrenado con {len(registros)} salidas (R² = {r2})." + (
+                "" if r2 >= MIN_R2 else " Aún no predice lo bastante bien, así que no se usa."
+            ),
         }
 
     except Exception as e:
@@ -187,15 +198,17 @@ def estado_modelo() -> dict:
     if _model is None:
         return {
             "activo": False,
-            "mensaje": "Modelo no entrenado. Reporta capturas reales y llama /ml/entrenar.",
+            "mensaje": f"Modelo sin entrenar: hacen falta {MIN_SAMPLES} regresos registrados entre todos los usuarios.",
         }
 
+    valido = (_model_meta.get("r2_cv") or 0) >= MIN_R2
     return {
-        "activo":               True,
+        "activo":               valido,
         "samples":              _model_meta.get("samples"),
         "r2_cv":                _model_meta.get("r2_cv"),
         "fecha_entrenamiento":  _model_meta.get("fecha_entrenamiento"),
-        "mensaje":              "Modelo activo y prediciendo capturas.",
+        "mensaje":              "Modelo activo y prediciendo capturas." if valido
+                                else "Modelo entrenado, pero aún no predice lo bastante bien: no se usa.",
     }
 
 

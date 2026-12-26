@@ -5,6 +5,9 @@ on:
     - cron: '*/10 * * * *'
   workflow_dispatch:
 
+permissions:
+  actions: write
+
 jobs:
   ping-backend:
     runs-on: ubuntu-latest
@@ -15,3 +18,9 @@ jobs:
           curl -sf --max-time 60 https://ringensoft-backend.onrender.com/ \
             && echo "Backend respondió OK" \
             || echo "Backend estaba durmiendo — solicitud de wake-up enviada"
+
+      # GitHub desactiva los cron tras 60 días sin commits; reactivarlo reinicia ese plazo
+      - name: Mantener activo este workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/keep-alive.yml/enable"
