@@ -1,32 +1,24 @@
 import numpy as np
-from shapely.geometry import Point, Polygon
+from shapely.geometry import LineString, Point, Polygon
+from shapely.prepared import prep
+from services.costa import COSTA_PERU
 
-# Zona Económica Exclusiva peruana (Pacífico Sur Oriental)
-# Polígono simplificado de la costa peruana — solo mar adentro
-POLIGONO_MAR_PERUANO = Polygon([
-    (-85.0, -3.0),
-    (-82.0, -3.5),
-    (-81.5, -5.0),
-    (-81.2, -6.5),
-    (-80.8, -8.0),
-    (-80.5, -9.5),
-    (-80.0, -11.0),
-    (-79.5, -12.5),
-    (-79.0, -14.0),
-    (-78.5, -15.5),
-    (-77.5, -17.0),
-    (-72.5, -18.5),
-    (-68.0, -18.5),
-    (-68.0, -3.0),
-    (-85.0, -3.0),
-])
+# Resolución de la grilla: 0.2 grados ~ 22 km entre puntos
+RESOLUCION_GRADOS = 0.2
 
+# Franja evaluada, medida desde la costa real. Las primeras 5 millas náuticas quedan fuera:
+# son zona de reproducción y pesca artesanal de menor escala.
+COSTA_MIN_KM = 9.3
+COSTA_MAX_KM = 370.0    # 200 millas náuticas
 
-# Distancia mínima de la costa en grados (~55km mar adentro)
-OFFSET_COSTA = 0.5
+KM_POR_GRADO = 111.32
+LAT_NORTE, LAT_SUR = -3.39, -18.35    # límites marítimos con Ecuador y Chile
 
-# Resolución de la grilla — 0.5 grados ~ 55km entre puntos
-RESOLUCION_GRADOS = 0.5
+_costa  = LineString([(lon, lat) for lat, lon in COSTA_PERU])
+_tierra = Polygon([*_costa.coords, (-60.0, _costa.coords[-1][1]), (-60.0, _costa.coords[0][1])]).buffer(0)
+# Encogida ~4 km porque el trazo 1:50 m no es exacto
+_tierra_segura = _tierra.buffer(-0.04)
+_tierra_prep   = prep(_tierra_segura)
 
 # Puertos pesqueros del Perú con coordenadas GPS reales (norte a sur)
 PUERTOS_PERU = [
@@ -49,7 +41,7 @@ PUERTOS_PERU = [
     {"id": "TAMBO_DE_MORA", "nombre": "Tambo de Mora",   "lat": -13.47, "lon": -76.19},
     {"id": "ATICO",         "nombre": "Atico",            "lat": -16.23, "lon": -73.68},
     {"id": "QUILCA",        "nombre": "Quilca",           "lat": -16.72, "lon": -72.42},
-    {"id": "CAMANÃ",        "nombre": "Camaná",           "lat": -16.62, "lon": -72.71},
+    {"id": "CAMANA",         "nombre": "Camaná",           "lat": -16.62, "lon": -72.71},
     {"id": "MOLLENDO",      "nombre": "Mollendo",         "lat": -17.02, "lon": -72.01},
     {"id": "MATARANI",      "nombre": "Matarani",         "lat": -17.00, "lon": -72.11},
     {"id": "ILO",           "nombre": "Ilo",              "lat": -17.64, "lon": -71.34},
@@ -60,22 +52,20 @@ _grilla_cache = None
 
 def generar_grilla() -> list[dict]:
     """
-    Genera puntos en el mar peruano con resolución de ~55km.
-    Solo incluye puntos dentro del polígono del mar peruano.
+    Genera puntos en el mar peruano con resolución de ~22 km, entre 5 y 200 millas de la costa.
     Cachea el resultado en memoria.
     """
     global _grilla_cache
     if _grilla_cache is not None:
         return _grilla_cache
 
-    lats = np.arange(-18.0, -3.5, RESOLUCION_GRADOS)
-    lons = np.arange(-82.0, -70.0, RESOLUCION_GRADOS)
-
     puntos = []
-    for lat in lats:
-        for lon in lons:
+    for lat in np.arange(-18.3, LAT_NORTE, RESOLUCION_GRADOS):
+        for lon in np.arange(-85.0, -70.0, RESOLUCION_GRADOS):
             punto = Point(lon, lat)
-            if POLIGONO_MAR_PERUANO.contains(punto) and es_suficientemente_offshore(float(lat), float(lon)):                
+            if _tierra.contains(punto):
+                continue
+            if COSTA_MIN_KM <= _costa.distance(punto) * KM_POR_GRADO <= COSTA_MAX_KM:
                 puntos.append({
                     "lat": round(float(lat), 4),
                     "lon": round(float(lon), 4),
@@ -134,24 +124,25 @@ def calcular_radio_km(
 
 def get_puerto(id_puerto: str) -> dict | None:
     """Retorna datos del puerto por ID."""
+    id_puerto = id_puerto.upper().replace("CAMANÃ", "CAMANA")   # id antiguo mal codificado
     for p in PUERTOS_PERU:
-        if p["id"] == id_puerto.upper():
+        if p["id"] == id_puerto:
             return p
     return None
 
-COSTA_APROXIMADA = [
-    (-3.5,  -80.5), (-4.0, -81.0), (-5.0, -81.0),
-    (-6.0,  -80.7), (-7.0, -79.8), (-8.0, -79.4),
-    (-9.0,  -78.6), (-10.0,-78.0), (-11.0,-77.6),
-    (-12.0, -77.2), (-13.0,-76.5), (-14.0,-76.0),
-    (-15.0, -75.3), (-16.0,-74.5), (-17.0,-72.0),
-    (-18.0, -70.8),
-]
 
-def es_suficientemente_offshore(lat: float, lon: float) -> bool:
-    MIN_DIST_GRADOS = 0.8
-    for c_lat, c_lon in COSTA_APROXIMADA:
-        if abs(lat - c_lat) < 1.5:
-            if lon > c_lon - MIN_DIST_GRADOS:
-                return False
-    return True
+def cruza_tierra(a: dict, b: dict) -> bool:
+    """True si el tramo recto entre dos puntos pasa por tierra firme."""
+    return _tierra_prep.intersects(LineString([(a["lon"], a["lat"]), (b["lon"], b["lat"])]))
+
+
+def zonas_alcanzables(puerto: dict, radio_km: float) -> list[dict]:
+    """Puntos de la grilla dentro del radio y con navegación directa desde el puerto."""
+    puntos = filtrar_por_radio(generar_grilla(), puerto["lat"], puerto["lon"], radio_km)
+    # Algunos puertos quedan unos km tierra adentro del trazo: no se cuenta el entorno del puerto
+    origen = Point(puerto["lon"], puerto["lat"])
+    tierra = prep(_tierra_segura.difference(origen.buffer(0.2)))
+    return [
+        p for p in puntos
+        if not tierra.intersects(LineString([(puerto["lon"], puerto["lat"]), (p["lon"], p["lat"])]))
+    ]

@@ -1,0 +1,36 @@
+# Entorno local completo: API en http://localhost:8000 y PostgreSQL con datos persistentes.
+#   docker compose up --build
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: fishroute
+      POSTGRES_PASSWORD: fishroute
+      POSTGRES_DB: fishroute_db
+    volumes:
+      - datos:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fishroute -d fishroute_db"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+asyncpg://fishroute:fishroute@db:5432/fishroute_db
+      SECRET_KEY: solo-para-desarrollo-local-no-usar-en-produccion
+      ALLOWED_ORIGINS: http://localhost:4200
+      # Opcionales: se toman del archivo .env si están definidas
+      AISSTREAM_API_KEY: ${AISSTREAM_API_KEY:-}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+      TWILIO_FROM_NUMBER: ${TWILIO_FROM_NUMBER:-}
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  datos:

@@ -1,36 +1,49 @@
-import redis
-import json
 import hashlib
-from functools import wraps
+import json
+import logging
+import os
+import time
 
-# Conexión a Redis local
+import redis
+
+logger = logging.getLogger(__name__)
+
 _client = None
 _redis_unavailable = False  # evita reconectar en cada llamada cuando Redis no está disponible
 
+# Respaldo en memoria cuando no hay Redis (se pierde al reiniciar): clave -> (vence, json)
+_memoria: dict[str, tuple[float, str]] = {}
+_MEMORIA_MAX = 2000
+
+
 def get_redis():
+    """Cliente Redis según REDIS_URL, o None si no está configurado o no responde."""
     global _client, _redis_unavailable
     if _redis_unavailable:
         return None
     if _client is None:
+        url = os.getenv("REDIS_URL", "").strip()
+        if not url:
+            _redis_unavailable = True
+            return None
         try:
-            _client = redis.Redis(
-                host="localhost", port=6379, db=0,
-                decode_responses=True,
-                socket_connect_timeout=1,
-                socket_timeout=2,
+            cliente = redis.Redis.from_url(
+                url, decode_responses=True, socket_connect_timeout=1, socket_timeout=2
             )
-            _client.ping()
-        except Exception:
-            _client = None
+            cliente.ping()
+            _client = cliente
+        except Exception as exc:
+            logger.warning("Redis no disponible (%s): se usa caché en memoria", type(exc).__name__)
             _redis_unavailable = True  # no volver a intentar hasta restart
     return _client
 
 
 def cache_get(key: str):
-    """Obtiene valor del cache. Retorna None si no existe o Redis no disponible."""
+    """Obtiene valor del cache. Retorna None si no existe o venció."""
     r = get_redis()
     if r is None:
-        return None
+        vence, val = _memoria.get(key, (0.0, None))
+        return json.loads(val) if val and vence > time.monotonic() else None
     try:
         val = r.get(key)
         return json.loads(val) if val else None
@@ -41,10 +54,17 @@ def cache_get(key: str):
 def cache_set(key: str, value: dict, ttl_segundos: int = 1800):
     """Guarda valor en cache con tiempo de expiración."""
     r = get_redis()
-    if r is None:
-        return
     try:
-        r.setex(key, ttl_segundos, json.dumps(value))
+        if r is not None:
+            r.setex(key, ttl_segundos, json.dumps(value))
+            return
+        ahora = time.monotonic()
+        if len(_memoria) >= _MEMORIA_MAX:
+            for k in [k for k, (vence, _) in _memoria.items() if vence <= ahora]:
+                del _memoria[k]
+            if len(_memoria) >= _MEMORIA_MAX:
+                _memoria.clear()
+        _memoria[key] = (ahora + ttl_segundos, json.dumps(value))
     except Exception:
         pass
 

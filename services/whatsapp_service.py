@@ -9,6 +9,7 @@ Variables de entorno requeridas:
     TWILIO_FROM_NUMBER  — Número sandbox Twilio (ej: whatsapp:+14155238886)
 """
 import os
+import re
 import logging
 
 logger = logging.getLogger(__name__)
@@ -24,6 +25,14 @@ def whatsapp_disponible() -> bool:
     return _DISPONIBLE
 
 
+def normalizar_numero(numero: str) -> str:
+    """'999 999 999' y '+51 999 999 999' → '+51999999999' (sin código de país se asume Perú)."""
+    limpio = re.sub(r"[^\d+]", "", numero)
+    if limpio.startswith("+"):
+        return limpio
+    return f"+51{limpio}" if len(limpio) == 9 else f"+{limpio}"
+
+
 def enviar_alerta_whatsapp(to_number: str, mensaje: str) -> bool:
     """
     Envía un mensaje de WhatsApp al número indicado.
@@ -37,7 +46,7 @@ def enviar_alerta_whatsapp(to_number: str, mensaje: str) -> bool:
     try:
         from twilio.rest import Client
         client  = Client(_ACCOUNT_SID, _AUTH_TOKEN)
-        to_fmt  = f"whatsapp:{to_number}" if not to_number.startswith("whatsapp:") else to_number
+        to_fmt  = "whatsapp:" + normalizar_numero(to_number)
         message = client.messages.create(
             body=f"🐟 FishRoute Pro\n{mensaje}",
             from_=_FROM_NUMBER,

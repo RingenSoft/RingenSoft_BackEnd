@@ -1,30 +1,34 @@
 import asyncio
 import logging
 import os
+import re
 import uuid
-from datetime import datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query, Depends, Request, UploadFile, File, Form, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel
-from typing import Optional, List
+from pydantic import BaseModel, Field, field_validator
+from typing import List, Literal, Optional
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func as sqlfunc
+from sqlalchemy import select, or_, func as sqlfunc
+from sqlalchemy.dialects.postgresql import insert
 from database import get_db
 import auth
 
 logger = logging.getLogger(__name__)
-from models import Usuario, Embarcacion, HistorialRuta, Avistamiento, PlanViaje, Mantenimiento, MensajeComunidad
+from models import Usuario, Embarcacion, HistorialRuta, Avistamiento, PlanViaje, Mantenimiento, MensajeComunidad, VotoAvistamiento
 from services.weather_service import obtener_condiciones_mar
-from services.ocean_service import obtener_datos_zona
+from services.captura_service import estimar_captura
+from services.ocean_service import ESPECIES_VALIDAS, obtener_datos_zona
 from services.fish_grid import (
-    generar_grilla, filtrar_por_radio,
-    calcular_radio_km, get_puerto, PUERTOS_PERU
+    calcular_radio_km, get_puerto, zonas_alcanzables, PUERTOS_PERU
 )
-from services.fish_score import calcular_scores_zona, seleccionar_mejores_zonas, _score_clima
-from services.route_optimizer import optimizar_ruta
+from services.fish_score import calcular_scores_zona, pesos_de, seleccionar_mejores_zonas, _score_clima
+from services.route_optimizer import haversine_km, optimizar_ruta, optimizar_rutas
+from services.currents_service import obtener_corrientes
+from services.vedas_service import estado_pesca, zonas_permitidas
 
 router = APIRouter(prefix="/api/v2", tags=["v2"])
 limiter = Limiter(key_func=get_remote_address)
@@ -58,7 +62,86 @@ class _ChatManager:
 chat_manager = _ChatManager()
 
 
+# --- AUTH ---
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+oauth2_scheme = HTTPBearer()
+
+async def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(oauth2_scheme),
+    db: AsyncSession = Depends(get_db)
+):
+    token = credentials.credentials
+    payload = auth.decodificar_token(token)
+    if not payload:
+        raise HTTPException(status_code=401, detail="Token inválido o expirado")
+    username = payload.get("sub")
+    result = await db.execute(select(Usuario).where(Usuario.username == username))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=401, detail="Usuario no encontrado")
+    return user
+
+
+async def get_usuario_opcional(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(HTTPBearer(auto_error=False)),
+    db: AsyncSession = Depends(get_db),
+) -> Optional[Usuario]:
+    """Usuario autenticado, o None si la petición no trae token."""
+    return await get_current_user(credentials, db) if credentials else None
+
+
+# --- PROPIEDAD DE DATOS ---
+def _rutas_de(usuario: Usuario):
+    """Condición SQL: rutas calculadas por el usuario o hechas con sus embarcaciones."""
+    return or_(
+        HistorialRuta.id_usuario == usuario.id_usuario,
+        HistorialRuta.id_embarcacion.in_(
+            select(Embarcacion.id_embarcacion).where(Embarcacion.owner_id == usuario.id_usuario)
+        ),
+    )
+
+
+async def _validar_embarcacion_propia(
+    db: AsyncSession, id_embarcacion: Optional[str], usuario: Optional[Usuario]
+) -> None:
+    """404 si se indica una embarcación que no es del usuario."""
+    if not id_embarcacion:
+        return
+    barco = await db.get(Embarcacion, id_embarcacion)
+    if not barco or not usuario or barco.owner_id != usuario.id_usuario:
+        raise HTTPException(status_code=404, detail="Embarcación no encontrada")
+
+
+def _mensaje_bloqueo(clima: dict) -> str:
+    if clima.get("datos_disponibles", True):
+        return "No es seguro salir al mar con las condiciones actuales."
+    return "No hay datos de clima en este momento: no se puede confirmar que sea seguro salir. Intenta de nuevo en unos minutos."
+
+
+def _extension_imagen(contenido: bytes) -> Optional[str]:
+    """Extensión según los primeros bytes del archivo; None si no es una imagen permitida."""
+    if contenido.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if contenido.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if contenido.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if contenido[:4] == b"RIFF" and contenido[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
 # --- SCHEMAS ---
+ZONA_PERU = timezone(timedelta(hours=-5))
+MAX_ZONAS_EVALUADAS = 200
+ZONAS_CANDIDATAS = 40    # mejores zonas entre las que elige cada modo de ruta
+MAX_PARADAS = 10
+MENSAJE_SIN_ZONAS = (
+    "No hay zonas de pesca alcanzables: con esta autonomía y combustible la embarcación no llega "
+    "a la zona permitida (desde 5 millas de la costa) y vuelve."
+)
+
+
 class RutaRequest(BaseModel):
     id_puerto:        str
     especie:          str = "ANCHOVETA"
@@ -71,9 +154,37 @@ class RutaRequest(BaseModel):
     tripulacion:      Optional[int]   = None
     top_zonas:        int = 5
     id_embarcacion:   Optional[str]   = None   # saved to history when provided
+    fecha:            Optional[date]  = None   # día de salida; hoy si no se indica
 
 
 # --- ENDPOINTS ---
+
+def _validar_especie(especie: str) -> str:
+    especie = especie.upper()
+    if especie not in ESPECIES_VALIDAS:
+        raise HTTPException(status_code=400, detail=f"Especie inválida. Válidas: {sorted(ESPECIES_VALIDAS)}")
+    return especie
+
+
+def _respuesta_veda(temporada: dict, **extra) -> dict:
+    return {
+        "status": "VEDA",
+        "mensaje": f"{temporada['especie'].capitalize()}: pesca cerrada para este barco y esta zona. {temporada['detalle']}",
+        "temporada": temporada,
+        **extra,
+    }
+
+
+def _score_sin_distancia(ocean: dict, clima: dict) -> float:
+    """FishScore de un punto sin puerto de origen: se reescala (falta el 20 % de distancia) a 0-100."""
+    p = pesos_de(ocean["especie"])
+    parcial = (
+        ocean["scores"]["clorofila"]   * p["clorofila"] +
+        ocean["scores"]["temperatura"] * p["temperatura"] +
+        _score_clima(clima)            * p["clima"]
+    )
+    return round(parcial / (1 - p["distancia"]), 1)
+
 
 @router.get("/condiciones")
 async def get_condiciones(
@@ -82,21 +193,18 @@ async def get_condiciones(
     especie: str   = Query("ANCHOVETA")
 ):
     """Condiciones actuales de una zona: clima, temperatura, clorofila y FishScore."""
+    especie = _validar_especie(especie)
     try:
         clima, ocean = await asyncio.gather(
             obtener_condiciones_mar(lat, lon),
             obtener_datos_zona(lat, lon, especie),
         )
+        fish_score_preliminar = _score_sin_distancia(ocean, clima)
         return {
             "zona": {"latitud": lat, "longitud": lon, "especie": especie},
             "clima": clima,
             "oceanografia": ocean,
-            "fish_score_preliminar": round(
-                ocean["scores"]["clorofila"]   * 0.35 +
-                ocean["scores"]["temperatura"] * 0.25 +
-                _score_clima(clima)            * 0.20,
-                1
-            )
+            "fish_score_preliminar": fish_score_preliminar,
         }
     except Exception as e:
         logger.exception("Error en /condiciones lat=%s lon=%s", lat, lon)
@@ -125,7 +233,12 @@ async def get_pronostico(
 
 @router.post("/ruta-optima")
 @limiter.limit("10/minute")
-async def post_ruta_optima(request: Request, req: RutaRequest, db: AsyncSession = Depends(get_db)):
+async def post_ruta_optima(
+    request: Request,
+    req: RutaRequest,
+    usuario: Optional[Usuario] = Depends(get_usuario_opcional),
+    db: AsyncSession = Depends(get_db),
+):
     """
     Calcula la ruta óptima de pesca para una embarcación.
     Usa datos reales de satélite (NASA/NOAA) y algoritmo VRP + 2-opt.
@@ -140,13 +253,7 @@ async def post_ruta_optima(request: Request, req: RutaRequest, db: AsyncSession 
         )
 
     # 2. Validar especie
-    especies_validas = ["ANCHOVETA", "BONITO", "CABALLA", "JUREL"]
-    especie = req.especie.upper()
-    if especie not in especies_validas:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Especie inválida. Válidas: {especies_validas}"
-        )
+    especie = _validar_especie(req.especie)
 
     # 3. Construir y validar perfil de embarcación
     velocidad_nudos  = req.velocidad_nudos   or 10.0
@@ -179,6 +286,7 @@ async def post_ruta_optima(request: Request, req: RutaRequest, db: AsyncSession 
     }
 
     combustible_pct = max(0.1, min(1.0, req.combustible_pct))
+    await _validar_embarcacion_propia(db, req.id_embarcacion, usuario)
 
     try:
         # 4. Obtener clima en el puerto de salida
@@ -189,7 +297,7 @@ async def post_ruta_optima(request: Request, req: RutaRequest, db: AsyncSession 
             return {
                 "status": "BLOQUEADO",
                 "alerta": clima["alerta"],
-                "mensaje": "No es seguro salir al mar con las condiciones actuales.",
+                "mensaje": _mensaje_bloqueo(clima),
                 "ruta": None
             }
 
@@ -199,37 +307,31 @@ async def post_ruta_optima(request: Request, req: RutaRequest, db: AsyncSession 
             embarcacion["autonomia_horas"],
             combustible_pct
         )
-        grilla = generar_grilla()
-        puntos_alcanzables = filtrar_por_radio(
-            grilla, puerto["lat"], puerto["lon"], radio_km
-        )
+        puntos_alcanzables = zonas_alcanzables(puerto, radio_km)
 
         if not puntos_alcanzables:
             return {
                 "status": "SIN_ZONAS",
-                "mensaje": "No hay zonas de pesca alcanzables con la autonomía actual de la embarcación.",
+                "mensaje": MENSAJE_SIN_ZONAS,
                 "radio_km": radio_km,
                 "resultado": None,
             }
 
-        # 7. Calcular FishScores — ordenar por distancia y evaluar hasta 40 puntos
-        puntos_alcanzables.sort(key=lambda p: p.get("distancia_km", 999))
-        muestra = puntos_alcanzables[:40]
+        # 7. Quitar las zonas donde la especie está cerrada para este barco
+        temporada = estado_pesca(especie, req.fecha, puerto["lat"], capacidad_bodega)
+        puntos_alcanzables = zonas_permitidas(puntos_alcanzables, especie, req.fecha, capacidad_bodega)
+        if not puntos_alcanzables:
+            return _respuesta_veda(temporada, resultado=None)
 
-        # Cache Redis: reutilizar scores del mismo puerto+especie si existen (TTL 30 min)
-        try:
-            from cache.redis_cache import cache_get, cache_set, TTL_SCORE
-            _cache_key = f"scores:{req.id_puerto.upper()}:{especie}"
-            scored = cache_get(_cache_key)
-            if scored is None:
-                scored = await calcular_scores_zona(muestra, especie, puerto["lat"], puerto["lon"])
-                cache_set(_cache_key, scored, TTL_SCORE)
-        except Exception:
-            scored = await calcular_scores_zona(muestra, especie, puerto["lat"], puerto["lon"])
+        # FishScores de las zonas más cercanas
+        puntos_alcanzables.sort(key=lambda p: p.get("distancia_km", 999))
+        muestra = puntos_alcanzables[:MAX_ZONAS_EVALUADAS]
+
+        scored = await calcular_scores_zona(muestra, especie, puerto["lat"], puerto["lon"])
 
         # 8. Seleccionar mejores zonas (más zonas = el optimizador tiene más para elegir)
         mejores = seleccionar_mejores_zonas(
-            scored, top_n=max(req.top_zonas, 10), score_minimo=20.0
+            scored, top_n=ZONAS_CANDIDATAS, score_minimo=20.0
         )
 
         if not mejores:
@@ -244,25 +346,37 @@ async def post_ruta_optima(request: Request, req: RutaRequest, db: AsyncSession 
             combustible_pct=combustible_pct,
             especie=especie,
             altura_olas=altura_olas,
+            corrientes=await obtener_corrientes([(z["lat"], z["lon"]) for z in mejores]),
+            max_paradas=max(1, min(req.top_zonas, MAX_PARADAS)),
         )
+        zonas_nodos = [n for n in resultado["ruta"] if n["tipo"] == "ZONA_PESCA"]
+        clorofila_vals = [n["clorofila"] for n in zonas_nodos if n.get("clorofila") is not None]
+        clorofila_media = round(sum(clorofila_vals) / len(clorofila_vals), 4) if clorofila_vals else None
+        temp_mar = scored[0].get("temperatura_c") if scored else None
+        captura = await estimar_captura(db, usuario, especie, puerto, capacidad_bodega, req.id_embarcacion, {
+            "fish_score": resultado["fish_score_promedio"], "clorofila": clorofila_media,
+            "temperatura": temp_mar, "olas": altura_olas, "viento": clima["viento"]["velocidad_kmh"],
+            "distancia": resultado["distancia_total_km"], "zonas": resultado["zonas_visitadas"],
+        })
+        resultado["captura"] = captura
+        resultado["carga_estimada_tm"] = captura["tm"]
 
         # 10. Guardar en historial si hubo zonas visitadas
         if resultado.get("zonas_visitadas", 0) > 0:
-            zonas_nodos = [n for n in resultado.get("ruta", []) if n["tipo"] == "ZONA_PESCA"]
-            clorofila_vals = [n["clorofila"] for n in zonas_nodos if n.get("clorofila") is not None]
             nueva_ruta = HistorialRuta(
                 id_embarcacion      = req.id_embarcacion,
+                id_usuario          = usuario.id_usuario if usuario else None,
                 distancia_total_km  = resultado["distancia_total_km"],
                 combustible_usado   = resultado["combustible_usado_l"],
                 carga_estimada_tm   = resultado["carga_estimada_tm"],
                 condicion_olas_m    = altura_olas,
                 condicion_viento    = clima["viento"]["velocidad_kmh"],
-                temp_mar_c          = scored[0].get("temperatura_c") if scored else None,
+                temp_mar_c          = temp_mar,
                 especie_objetivo    = especie,
                 fish_score_promedio = resultado.get("fish_score_promedio"),
                 zonas_visitadas_num = resultado.get("zonas_visitadas"),
                 tiempo_total_horas  = resultado.get("tiempo_total_horas"),
-                clorofila_promedio  = round(sum(clorofila_vals) / len(clorofila_vals), 4) if clorofila_vals else None,
+                clorofila_promedio  = clorofila_media,
                 ruta_json           = resultado.get("ruta"),
             )
             db.add(nueva_ruta)
@@ -273,6 +387,7 @@ async def post_ruta_optima(request: Request, req: RutaRequest, db: AsyncSession 
             "alerta": clima["alerta"],
             "radio_operacion_km": radio_km,
             "puntos_evaluados": len(muestra),
+            "temporada": temporada,
             "resultado": resultado,
         }
 
@@ -285,18 +400,21 @@ async def post_ruta_optima(request: Request, req: RutaRequest, db: AsyncSession 
 
 @router.post("/rutas-comparadas")
 @limiter.limit("5/minute")
-async def post_rutas_comparadas(request: Request, req: RutaRequest, db: AsyncSession = Depends(get_db)):
+async def post_rutas_comparadas(
+    request: Request,
+    req: RutaRequest,
+    usuario: Optional[Usuario] = Depends(get_usuario_opcional),
+    db: AsyncSession = Depends(get_db),
+):
     """
-    Calcula 3 rutas alternativas (equilibrada, máxima captura, mínimo combustible)
+    Calcula 3 rutas alternativas (equilibrada, mejores zonas, mínimo combustible)
     para que el capitán elija la que mejor se ajuste a sus objetivos.
     """
     puerto = get_puerto(req.id_puerto)
     if not puerto:
         raise HTTPException(status_code=404, detail=f"Puerto '{req.id_puerto}' no encontrado.")
 
-    especie = req.especie.upper()
-    if especie not in ["ANCHOVETA", "BONITO", "CABALLA", "JUREL"]:
-        raise HTTPException(status_code=400, detail="Especie inválida.")
+    especie = _validar_especie(req.especie)
 
     embarcacion = {
         "velocidad_promedio": req.velocidad_nudos   or 10.0,
@@ -311,53 +429,53 @@ async def post_rutas_comparadas(request: Request, req: RutaRequest, db: AsyncSes
     try:
         clima = await obtener_condiciones_mar(puerto["lat"], puerto["lon"])
         if not clima["navegacion_segura"]:
-            return {"status": "BLOQUEADO", "alerta": clima["alerta"], "rutas": None}
+            return {"status": "BLOQUEADO", "alerta": clima["alerta"], "mensaje": _mensaje_bloqueo(clima), "rutas": None}
 
         radio_km = calcular_radio_km(
             embarcacion["velocidad_promedio"],
             embarcacion["autonomia_horas"],
             combustible_pct,
         )
-        grilla   = generar_grilla()
-        puntos   = filtrar_por_radio(grilla, puerto["lat"], puerto["lon"], radio_km)
+        puntos   = zonas_alcanzables(puerto, radio_km)
+        if not puntos:
+            return {"status": "SIN_ZONAS", "alerta": clima["alerta"], "mensaje": MENSAJE_SIN_ZONAS, "rutas": []}
+        temporada = estado_pesca(especie, req.fecha, puerto["lat"], embarcacion["capacidad_bodega"])
+        puntos = zonas_permitidas(puntos, especie, req.fecha, embarcacion["capacidad_bodega"])
+        if not puntos:
+            return _respuesta_veda(temporada, rutas=[])
         puntos.sort(key=lambda p: p.get("distancia_km", 999))
-        muestra  = puntos[:40]
+        muestra  = puntos[:MAX_ZONAS_EVALUADAS]
         scored   = await calcular_scores_zona(muestra, especie, puerto["lat"], puerto["lon"])
-        mejores  = seleccionar_mejores_zonas(scored, top_n=max(req.top_zonas, 10), score_minimo=10.0) or scored[:5]
+        mejores  = seleccionar_mejores_zonas(scored, top_n=ZONAS_CANDIDATAS, score_minimo=10.0) or scored[:5]
 
         altura_olas = clima["mar"]["altura_olas_m"]
 
-        # Intentar obtener corrientes para las zonas (sin bloquear si falla)
-        corrientes = {}
-        try:
-            from services.currents_service import obtener_corriente
-            tasks = {(z["lat"], z["lon"]): obtener_corriente(z["lat"], z["lon"]) for z in mejores}
-            resultados_cor = await asyncio.gather(*tasks.values(), return_exceptions=True)
-            for key, res in zip(tasks.keys(), resultados_cor):
-                if not isinstance(res, Exception):
-                    corrientes[key] = res
-        except Exception:
-            pass
+        corrientes = await obtener_corrientes([(z["lat"], z["lon"]) for z in mejores])
 
-        rutas = []
-        for modo in ["equilibrado", "max_captura", "min_combustible"]:
-            r = optimizar_ruta(
-                puerto=puerto,
-                zonas=mejores,
-                embarcacion=embarcacion,
-                combustible_pct=combustible_pct,
-                especie=especie,
-                altura_olas=altura_olas,
-                modo=modo,
-                corrientes=corrientes,
-            )
-            rutas.append(r)
+        # La captura esperada es de la salida completa: no cambia con el modo de ruta
+        captura = await estimar_captura(
+            db, usuario, especie, puerto, embarcacion["capacidad_bodega"], req.id_embarcacion
+        )
+        por_modo = optimizar_rutas(
+            puerto=puerto,
+            zonas=mejores,
+            embarcacion=embarcacion,
+            combustible_pct=combustible_pct,
+            especie=especie,
+            altura_olas=altura_olas,
+            corrientes=corrientes,
+            max_paradas=max(1, min(req.top_zonas, MAX_PARADAS)),
+        )
+        rutas = [
+            {**r, "captura": captura, "carga_estimada_tm": captura["tm"]} for r in por_modo.values()
+        ]
 
         return {
             "status":            "OK",
             "alerta":            clima["alerta"],
             "radio_operacion_km": radio_km,
             "puntos_evaluados":  len(muestra),
+            "temporada":         temporada,
             "rutas":             rutas,
         }
 
@@ -371,8 +489,11 @@ async def post_rutas_comparadas(request: Request, req: RutaRequest, db: AsyncSes
 # --- ENDPOINTS ML ---
 
 @router.post("/ml/entrenar")
-async def ml_entrenar(db: AsyncSession = Depends(get_db)):
-    """Entrena o re-entrena el modelo ML con los datos históricos disponibles."""
+async def ml_entrenar(
+    current_user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Entrena o re-entrena el modelo ML con los datos históricos disponibles. Requiere autenticación."""
     try:
         from services.ml_service import entrenar_modelo
         resultado = await entrenar_modelo(db)
@@ -391,26 +512,6 @@ async def ml_estado():
     except Exception as e:
         logger.exception("Error al consultar estado ML")
         raise HTTPException(status_code=500, detail="Error al consultar estado del modelo")
-
-
-# --- AUTH ---
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-oauth2_scheme = HTTPBearer()
-
-async def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(oauth2_scheme),
-    db: AsyncSession = Depends(get_db)
-):
-    token = credentials.credentials
-    payload = auth.decodificar_token(token)
-    if not payload:
-        raise HTTPException(status_code=401, detail="Token inválido o expirado")
-    username = payload.get("sub")
-    result = await db.execute(select(Usuario).where(Usuario.username == username))
-    user = result.scalar_one_or_none()
-    if not user:
-        raise HTTPException(status_code=401, detail="Usuario no encontrado")
-    return user
 
 
 class LoginRequest(BaseModel):
@@ -476,7 +577,7 @@ async def get_historial(
     db: AsyncSession = Depends(get_db)
 ):
     """Retorna el historial de rutas. Acepta ?id_embarcacion=X para filtrar."""
-    query = select(HistorialRuta).order_by(HistorialRuta.fecha_calculo.desc())
+    query = select(HistorialRuta).where(_rutas_de(current_user)).order_by(HistorialRuta.fecha_calculo.desc())
     if id_embarcacion:
         query = query.where(HistorialRuta.id_embarcacion == id_embarcacion)
     result = await db.execute(query.limit(50))
@@ -511,8 +612,9 @@ async def get_historial_pendientes(
     """Rutas calculadas que aún no tienen captura real reportada."""
     result = await db.execute(
         select(HistorialRuta)
+        .where(_rutas_de(current_user))
         .where(HistorialRuta.captura_real_tm.is_(None))
-        .where(HistorialRuta.carga_estimada_tm.isnot(None))
+        .where(HistorialRuta.distancia_total_km.isnot(None))
         .order_by(HistorialRuta.fecha_calculo.desc())
         .limit(20)
     )
@@ -533,60 +635,6 @@ async def get_historial_pendientes(
             for r in rutas
         ]
     }
-
-class CapturaReport(BaseModel):
-    id_embarcacion:  str
-    captura_real_tm: float
-    especie:         str = "ANCHOVETA"
-    notas:           Optional[str] = None
-    id_ruta:         Optional[int] = None   # si se provee, actualiza esa ruta
-
-
-@router.post("/captura/reportar")
-async def reportar_captura(
-    req: CapturaReport,
-    current_user: Usuario = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
-):
-    """
-    Reporta la captura real de una salida.
-    - Si se envía id_ruta: actualiza la captura de esa ruta existente.
-    - Si no se envía id_ruta: crea un registro independiente de captura.
-    """
-    if req.id_ruta is not None:
-        result = await db.execute(
-            select(HistorialRuta).where(HistorialRuta.id_ruta == req.id_ruta)
-        )
-        ruta = result.scalar_one_or_none()
-        if not ruta:
-            raise HTTPException(status_code=404, detail="Ruta no encontrada")
-        ruta.captura_real_tm = req.captura_real_tm
-        await db.commit()
-        return {
-            "mensaje":    "Captura actualizada correctamente",
-            "id_ruta":    req.id_ruta,
-            "captura_tm": req.captura_real_tm,
-            "especie":    req.especie,
-        }
-
-    # Sin id_ruta: registro independiente de captura (sin ruta pre-calculada)
-    nueva_ruta = HistorialRuta(
-        id_embarcacion     = req.id_embarcacion,
-        distancia_total_km = None,
-        combustible_usado  = None,
-        carga_estimada_tm  = None,
-        captura_real_tm    = req.captura_real_tm,
-        especie_objetivo   = req.especie,
-    )
-    db.add(nueva_ruta)
-    await db.commit()
-
-    return {
-        "mensaje":    "Captura registrada correctamente",
-        "captura_tm": req.captura_real_tm,
-        "especie":    req.especie,
-    }
-
 
 # --- EMBARCACIONES ---
 class EmbarcacionCreate(BaseModel):
@@ -714,25 +762,24 @@ async def eliminar_embarcacion(
 @router.get("/zonas-calor")
 async def get_zonas_calor(
     puerto_id: str = "CHIMBOTE",
-    especie: str = "ANCHOVETA"
+    especie: str = "ANCHOVETA",
+    bodega: float = Query(15.0, gt=0, description="TM de bodega: la temporada depende del tamaño del barco"),
 ):
     """Retorna FishScores de todas las zonas alcanzables para el mapa de calor."""
-    from services.fish_grid import generar_grilla, filtrar_por_radio, get_puerto
-    from services.fish_score import calcular_scores_zona
+
+    especie = _validar_especie(especie)
 
     puerto = get_puerto(puerto_id)
     if not puerto:
         raise HTTPException(status_code=404, detail="Puerto no encontrado")
 
     try:
-        grilla = generar_grilla()
-        puntos = filtrar_por_radio(grilla, puerto["lat"], puerto["lon"], 300)
-        muestra = puntos[:15]
-
-        scored = await calcular_scores_zona(muestra, especie, puerto["lat"], puerto["lon"])
+        puntos = zonas_alcanzables(puerto, 300)
+        scored = await calcular_scores_zona(puntos, especie, puerto["lat"], puerto["lon"])
         return {
             "puerto": puerto,
             "especie": especie,
+            "temporada": estado_pesca(especie, None, puerto["lat"], bodega),
             "zonas": [
                 {
                     "lat":        z["lat"],
@@ -746,70 +793,100 @@ async def get_zonas_calor(
             ]
         }
     except Exception as e:
+        logger.exception("Error en /zonas-calor puerto=%s", puerto_id)
         # Retornar zonas vacías con advertencia en vez de HTTP 500
         return {
             "puerto": puerto,
             "especie": especie,
             "zonas": [],
-            "advertencia": f"No se pudieron calcular zonas: {str(e)[:120]}"
+            "advertencia": "No se pudieron calcular las zonas. Intenta de nuevo en unos minutos."
         }
 @router.get("/estadisticas")
-async def get_estadisticas(db: AsyncSession = Depends(get_db)):
-    """Estadísticas agregadas del historial de rutas."""
-    result = await db.execute(
-        select(HistorialRuta).order_by(HistorialRuta.fecha_calculo.desc())
-    )
-    rutas = result.scalars().all()
+async def get_estadisticas(
+    current_user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Estadísticas agregadas de las rutas del usuario autenticado."""
+    propias = _rutas_de(current_user)
+    # Conteo total y capturas reales via SQL — sin cargar todos los registros
+    total_result = await db.execute(select(sqlfunc.count(HistorialRuta.id_ruta)).where(propias))
+    total = total_result.scalar() or 0
 
-    if not rutas:
+    capturas_result = await db.execute(
+        select(sqlfunc.count(HistorialRuta.id_ruta))
+        .where(propias, HistorialRuta.captura_real_tm.isnot(None))
+    )
+    capturas_reales = capturas_result.scalar() or 0
+
+    if total == 0:
         return {"total": 0, "por_especie": [], "top_rutas": [], "capturas_reales": 0}
 
-    por_especie: dict = {}
-    for r in rutas:
-        esp = r.especie_objetivo or "DESCONOCIDA"
-        if esp not in por_especie:
-            por_especie[esp] = {"especie": esp, "rutas": 0, "km_total": 0, "carga_total": 0}
-        por_especie[esp]["rutas"]      += 1
-        por_especie[esp]["km_total"]   += r.distancia_total_km or 0
-        por_especie[esp]["carga_total"] += r.carga_estimada_tm or 0
+    # Agregados por especie via SQL
+    especie_result = await db.execute(
+        select(
+            HistorialRuta.especie_objetivo,
+            sqlfunc.count(HistorialRuta.id_ruta).label("rutas"),
+            sqlfunc.coalesce(sqlfunc.sum(HistorialRuta.distancia_total_km), 0).label("km_total"),
+            sqlfunc.coalesce(sqlfunc.sum(HistorialRuta.captura_real_tm), 0).label("captura_total"),
+        ).where(propias).group_by(HistorialRuta.especie_objetivo)
+    )
+    por_especie = [
+        {
+            "especie":     row.especie_objetivo or "DESCONOCIDA",
+            "rutas":       row.rutas,
+            "km_total":    round(float(row.km_total), 1),
+            "captura_total": round(float(row.captura_total), 2),
+        }
+        for row in especie_result.all()
+    ]
 
-    top_rutas = sorted(rutas, key=lambda r: r.distancia_total_km or 0, reverse=True)[:5]
-    capturas_reales = sum(1 for r in rutas if r.captura_real_tm is not None)
+    # Totales globales via SQL
+    totales_result = await db.execute(
+        select(
+            sqlfunc.coalesce(sqlfunc.sum(HistorialRuta.distancia_total_km), 0).label("km"),
+            sqlfunc.coalesce(sqlfunc.sum(HistorialRuta.captura_real_tm), 0).label("captura"),
+        ).where(propias)
+    )
+    totales = totales_result.one()
+
+    # Top 5 por distancia y últimas 20 — limitadas
+    top_result = await db.execute(
+        select(HistorialRuta)
+        .where(propias, HistorialRuta.distancia_total_km.isnot(None))
+        .order_by(HistorialRuta.distancia_total_km.desc())
+        .limit(5)
+    )
+    top_rutas = top_result.scalars().all()
+
+    ultimas_result = await db.execute(
+        select(HistorialRuta).where(propias).order_by(HistorialRuta.fecha_calculo.desc()).limit(20)
+    )
+    ultimas = ultimas_result.scalars().all()
+
+    def _ruta_dict(r, include_fish=False):
+        d = {
+            "id":           r.id_ruta,
+            "especie":      r.especie_objetivo,
+            "distancia":    r.distancia_total_km,
+            "carga":        r.carga_estimada_tm,
+            "captura_real": r.captura_real_tm,
+            "fecha":        r.fecha_calculo.isoformat() if r.fecha_calculo else None,
+            "olas":         r.condicion_olas_m,
+            "temp_mar":     r.temp_mar_c,
+        }
+        if include_fish:
+            d["fish_score"]   = r.fish_score_promedio
+            d["tiempo_horas"] = r.tiempo_total_horas
+        return d
 
     return {
-        "total":            len(rutas),
-        "km_total":         round(sum(r.distancia_total_km or 0 for r in rutas), 1),
-        "carga_total_tm":   round(sum(r.carga_estimada_tm or 0 for r in rutas), 1),
-        "capturas_reales":  capturas_reales,
-        "por_especie":      list(por_especie.values()),
-        "top_rutas": [
-            {
-                "id":         r.id_ruta,
-                "especie":    r.especie_objetivo,
-                "distancia":  r.distancia_total_km,
-                "carga":      r.carga_estimada_tm,
-                "captura_real": r.captura_real_tm,
-                "fecha":      r.fecha_calculo.isoformat() if r.fecha_calculo else None,
-                "olas":       r.condicion_olas_m,
-                "temp_mar":   r.temp_mar_c,
-            }
-            for r in top_rutas
-        ],
-        "ultimas_rutas": [
-            {
-                "id":           r.id_ruta,
-                "especie":      r.especie_objetivo,
-                "distancia":    r.distancia_total_km,
-                "carga":        r.carga_estimada_tm,
-                "captura_real": r.captura_real_tm,
-                "fecha":        r.fecha_calculo.isoformat() if r.fecha_calculo else None,
-                "olas":         r.condicion_olas_m,
-                "temp_mar":     r.temp_mar_c,
-                "fish_score":   r.fish_score_promedio,
-                "tiempo_horas": r.tiempo_total_horas,
-            }
-            for r in rutas[:20]
-        ],
+        "total":          total,
+        "km_total":       round(float(totales.km), 1),
+        "captura_total_tm": round(float(totales.captura), 2),
+        "capturas_reales": capturas_reales,
+        "por_especie":    por_especie,
+        "top_rutas":      [_ruta_dict(r) for r in top_rutas],
+        "ultimas_rutas":  [_ruta_dict(r, include_fish=True) for r in ultimas],
     }
 
 
@@ -838,26 +915,6 @@ async def cambiar_estado_embarcacion(
     return {"id_embarcacion": barco.id_embarcacion, "estado": barco.estado}
 
 
-@router.patch("/historial/{id_ruta}/captura")
-async def reportar_captura_ruta(
-    id_ruta: int,
-    captura_tm: float,
-    current_user: Usuario = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
-):
-    """Actualiza la captura real de una ruta existente."""
-    result = await db.execute(
-        select(HistorialRuta).where(HistorialRuta.id_ruta == id_ruta)
-    )
-    ruta = result.scalar_one_or_none()
-    if not ruta:
-        raise HTTPException(status_code=404, detail="Ruta no encontrada")
-    ruta.captura_real_tm = captura_tm
-    await db.commit()
-    return {"mensaje": "Captura registrada", "id_ruta": id_ruta, "captura_tm": captura_tm}
-
-
-# --- AVISTAMIENTOS ---
 class AvistamientoCreate(BaseModel):
     especie:     str
     zona:        str
@@ -878,6 +935,7 @@ async def get_avistamientos(db: AsyncSession = Depends(get_db)):
             "descripcion": a.descripcion,
             "fecha":       a.fecha.isoformat() if a.fecha else None,
             "votos":       a.votos,
+            "foto_url":    a.foto_url,
         }
         for a in items
     ]
@@ -908,17 +966,29 @@ async def crear_avistamiento(
     }
 
 @router.patch("/avistamientos/{id_avistamiento}/votar")
+@limiter.limit("10/minute")
 async def votar_avistamiento(
+    request: Request,
     id_avistamiento: int,
+    current_user: Usuario = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """Incrementa el contador de votos de un avistamiento."""
+    """Incrementa el contador de votos de un avistamiento. Requiere autenticación."""
     result = await db.execute(
         select(Avistamiento).where(Avistamiento.id == id_avistamiento)
     )
     item = result.scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="Avistamiento no encontrado")
+    if item.id_usuario == current_user.id_usuario:
+        raise HTTPException(status_code=400, detail="No puedes votar tu propio avistamiento")
+    voto = await db.execute(
+        insert(VotoAvistamiento)
+        .values(id_avistamiento=id_avistamiento, id_usuario=current_user.id_usuario)
+        .on_conflict_do_nothing()
+    )
+    if voto.rowcount == 0:
+        raise HTTPException(status_code=400, detail="Ya marcaste este avistamiento como útil")
     item.votos += 1
     await db.commit()
     return {"id": item.id, "votos": item.votos}
@@ -936,8 +1006,19 @@ class PlanCreate(BaseModel):
     notas:           Optional[str] = None
     condiciones_json: Optional[str] = None
 
+    @field_validator("fecha_salida")
+    @classmethod
+    def _fecha_no_pasada(cls, v: str) -> str:
+        try:
+            fecha = date.fromisoformat(v)
+        except ValueError:
+            raise ValueError("La fecha de salida no es válida")
+        if fecha < datetime.now(ZONA_PERU).date():
+            raise ValueError("La fecha de salida ya pasó")
+        return v
+
 class PlanEstadoUpdate(BaseModel):
-    estado: str
+    estado: Literal["PLANIFICADO", "COMPLETADO", "CANCELADO"]
 
 def _plan_to_dict(p: PlanViaje) -> dict:
     return {
@@ -1120,6 +1201,16 @@ class PerfilUpdate(BaseModel):
     anos_experiencia: Optional[int]   = None
     licencia_pesca:   Optional[str]   = None
     telefono:         Optional[str]   = None
+    contacto_emergencia: Optional[str] = None
+    avisos_whatsapp:  Optional[bool]  = None
+
+    @field_validator("telefono", "contacto_emergencia")
+    @classmethod
+    def _telefono_valido(cls, v: Optional[str]) -> Optional[str]:
+        # Vacío = borrar el número. Un contacto mal escrito haría fallar el SOS.
+        if v and not re.fullmatch(r"\+?(?:[\s-]?\d){9,15}", v.strip()):
+            raise ValueError("El teléfono debe tener entre 9 y 15 dígitos, con código de país")
+        return v.strip() if v else v
 
 @router.get("/perfil")
 async def get_perfil(
@@ -1136,6 +1227,8 @@ async def get_perfil(
         "anos_experiencia": current_user.anos_experiencia,
         "licencia_pesca":   current_user.licencia_pesca,
         "telefono":         current_user.telefono,
+        "contacto_emergencia": current_user.contacto_emergencia,
+        "avisos_whatsapp":  bool(current_user.avisos_whatsapp),
     }
 
 @router.patch("/perfil")
@@ -1147,6 +1240,8 @@ async def actualizar_perfil(
     """Actualiza los datos extendidos del perfil del usuario."""
     for field, value in req.model_dump(exclude_none=True).items():
         setattr(current_user, field, value)
+    if current_user.avisos_whatsapp and not (current_user.telefono and current_user.zona_habitual):
+        raise HTTPException(status_code=422, detail="Para recibir avisos necesitas teléfono y puerto habitual")
     await db.commit()
     return {"mensaje": "Perfil actualizado correctamente"}
 
@@ -1215,7 +1310,9 @@ async def get_mensajes(db: AsyncSession = Depends(get_db)):
     ]
 
 @router.post("/mensajes")
+@limiter.limit("10/minute")
 async def crear_mensaje(
+    request: Request,
     req: MensajeCreate,
     current_user: Usuario = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
@@ -1302,18 +1399,14 @@ async def get_mareas(
 
 @router.get("/vedas")
 async def get_vedas(
-    especie: str = Query("ANCHOVETA"),
-    fecha:   str = Query(None, description="YYYY-MM-DD para verificar veda en esa fecha"),
+    especie: Optional[str]  = Query(None, description="Una especie; sin ella se devuelven todas"),
+    fecha:   Optional[date] = Query(None, description="YYYY-MM-DD; hoy si no se indica"),
+    lat:     float          = Query(-9.0, ge=-90, le=90),
+    bodega:  float          = Query(15.0, gt=0, description="TM de bodega del barco"),
 ):
-    """
-    Retorna períodos de veda para una especie.
-    Si se pasa 'fecha', verifica si esa fecha está en veda.
-    """
-    from services.vedas_service import get_vedas_especie, verificar_veda
-    resultado = get_vedas_especie(especie)
-    if fecha:
-        resultado["verificacion"] = verificar_veda(especie, fecha)
-    return resultado
+    """Situación legal de cada especie para una fecha, zona y tamaño de barco, con su norma."""
+    especies = [_validar_especie(especie)] if especie else sorted(ESPECIES_VALIDAS)
+    return {"temporadas": [estado_pesca(e, fecha, lat, bodega) for e in especies]}
 
 
 # --- AVISTAMIENTO CON FOTO ---
@@ -1330,16 +1423,29 @@ async def crear_avistamiento_con_foto(
     """
     Publica un avistamiento con foto opcional (JPEG/PNG/WebP, máx 5 MB).
     Usa multipart/form-data.
+
+    ⚠️  STORAGE EFÍMERO EN RENDER.COM ⚠️
+    Las fotos se guardan en disco local (`uploads/avistamientos/`).
+    En Render.com el filesystem es efímero — las fotos se pierden en cada deploy.
+    Para producción, migrar a Cloudinary o S3:
+      1. pip install cloudinary
+      2. Configurar CLOUDINARY_URL en .env
+      3. Reemplazar `ruta.write_bytes(contenido)` por cloudinary.uploader.upload(contenido)
+      4. Usar la URL devuelta por Cloudinary como foto_url
+    Ver: https://cloudinary.com/documentation/python_quickstart
     """
     foto_url = None
     if foto and foto.filename:
         content_type = foto.content_type or ""
         if content_type not in ALLOWED_IMG_TYPES:
             raise HTTPException(status_code=400, detail="Formato de imagen no permitido. Usa JPEG, PNG o WebP.")
-        contenido = await foto.read()
+        contenido = await foto.read(MAX_IMG_BYTES + 1)
         if len(contenido) > MAX_IMG_BYTES:
             raise HTTPException(status_code=400, detail="La imagen supera el límite de 5 MB.")
-        ext      = Path(foto.filename).suffix.lower() or ".jpg"
+        # La extensión sale del contenido real, nunca del nombre que envía el cliente
+        ext = _extension_imagen(contenido)
+        if ext is None:
+            raise HTTPException(status_code=400, detail="El archivo no es una imagen válida.")
         nombre   = f"{uuid.uuid4().hex}{ext}"
         ruta     = UPLOADS_DIR / nombre
         ruta.write_bytes(contenido)
@@ -1414,57 +1520,41 @@ async def get_fishscore_tendencia(
 
 # --- AIS — TRÁFICO DE EMBARCACIONES CERCANAS ---
 
-_AIS_API_KEY = os.getenv("AIS_API_KEY", "")
+@router.get("/capacidades")
+async def get_capacidades():
+    """Servicios opcionales activos en este servidor, para no mostrar botones que no harían nada."""
+    from services.ais_service import ais_disponible
+    from services.whatsapp_service import whatsapp_disponible
+    return {"ais": ais_disponible(), "whatsapp": whatsapp_disponible()}
+
 
 @router.get("/ais/cercanos")
 async def get_ais_cercanos(
     lat:    float = Query(..., examples=[-9.07]),
     lon:    float = Query(..., examples=[-78.59]),
-    radio:  float = Query(50.0, description="Radio de búsqueda en km"),
+    radio:  float = Query(50.0, gt=0, le=500, description="Radio de búsqueda en km"),
 ):
-    """
-    Retorna embarcaciones AIS cercanas a un punto.
-    Requiere AIS_API_KEY en .env (Datalastic o similar).
-    Sin API key retorna lista vacía con aviso.
-    """
-    if not _AIS_API_KEY:
-        return {
-            "disponible": False,
-            "vessels":    [],
-            "nota":       "Configura AIS_API_KEY en .env para activar tráfico en tiempo real.",
-        }
-    try:
-        import httpx
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            # Datalastic free-tier endpoint
-            resp = await client.get(
-                "https://api.datalastic.com/api/v0/vessel_inrange",
-                params={
-                    "api-key":   _AIS_API_KEY,
-                    "latitude":  lat,
-                    "longitude": lon,
-                    "range":     int(radio),
-                },
-            )
-            resp.raise_for_status()
-            data = resp.json()
-        vessels = [
-            {
-                "mmsi":      v.get("mmsi"),
-                "nombre":    v.get("name", "Desconocido"),
-                "tipo":      v.get("ship_type", ""),
-                "lat":       v.get("latitude"),
-                "lon":       v.get("longitude"),
-                "velocidad": v.get("speed"),
-                "rumbo":     v.get("heading"),
-                "bandera":   v.get("flag"),
-            }
-            for v in data.get("data", [])
-        ]
-        return {"disponible": True, "vessels": vessels, "total": len(vessels)}
-    except Exception as exc:
-        logger.warning("Error AIS: %s", exc)
-        return {"disponible": False, "vessels": [], "nota": str(exc)[:120]}
+    """Barcos vistos por AIS en la última media hora. Requiere AISSTREAM_API_KEY."""
+    from services.ais_service import ais_disponible, cercanos
+    return {"disponible": ais_disponible(), "vessels": cercanos(lat, lon, radio)}
+
+
+@router.get("/ais/cobertura")
+async def get_ais_cobertura():
+    """Barcos recibidos cerca de cada puerto: mide si aisstream tiene antenas en el Perú."""
+    from services.ais_service import cobertura
+    return cobertura()
+
+
+# --- AVISO DE MAR PARA MAÑANA ---
+
+@router.get("/avisos/manana")
+async def get_aviso_manana(puerto_id: str = Query(...)):
+    """El mismo texto que se envía por WhatsApp: a qué hora habrá buen mar mañana."""
+    from services.avisos_service import aviso_de_manana
+    if not get_puerto(puerto_id):
+        raise HTTPException(status_code=404, detail="Puerto no encontrado")
+    return {"aviso": await aviso_de_manana(puerto_id)}
 
 
 # --- FLOTA MULTI-EMBARCACION ---
@@ -1474,7 +1564,8 @@ class FlotaOptimaRequest(BaseModel):
     especie:          str           = "ANCHOVETA"
     combustible_pct:  float         = 1.0
     id_embarcaciones: List[str]     # IDs de las embarcaciones a optimizar juntas
-    top_zonas:        int           = 8
+    top_zonas:        int           = Field(5, ge=1, le=MAX_PARADAS)   # zonas por barco
+    fecha:            Optional[date] = None
 
 @router.post("/flota/optimizar")
 @limiter.limit("5/minute")
@@ -1485,8 +1576,8 @@ async def optimizar_flota(
     db:           AsyncSession     = Depends(get_db),
 ):
     """
-    Distribuye zonas de pesca óptimas entre múltiples embarcaciones de la flota.
-    Cada embarcación recibe zonas no solapadas para maximizar la captura total.
+    Reparte las mejores zonas entre varios barcos: cada uno recibe un sector propio,
+    a su alcance y donde su bodega tiene permitido pescar la especie.
     """
     if not req.id_embarcaciones:
         raise HTTPException(status_code=400, detail="Debes incluir al menos una embarcación.")
@@ -1497,7 +1588,8 @@ async def optimizar_flota(
     if not puerto:
         raise HTTPException(status_code=404, detail=f"Puerto '{req.id_puerto}' no encontrado.")
 
-    especie = req.especie.upper()
+    especie = _validar_especie(req.especie)
+    combustible_pct = max(0.1, min(1.0, req.combustible_pct))
 
     # Cargar embarcaciones del usuario
     result = await db.execute(
@@ -1513,91 +1605,82 @@ async def optimizar_flota(
     try:
         clima = await obtener_condiciones_mar(puerto["lat"], puerto["lon"])
         if not clima["navegacion_segura"]:
-            return {"status": "BLOQUEADO", "alerta": clima["alerta"], "asignaciones": []}
-
-        # Generar grilla amplia y calcular scores (30 min cache)
-        try:
-            from cache.redis_cache import cache_get, cache_set, TTL_SCORE
-            _ck = f"scores:{req.id_puerto.upper()}:{especie}"
-            scored = cache_get(_ck)
-            if scored is None:
-                grilla  = generar_grilla()
-                puntos  = filtrar_por_radio(grilla, puerto["lat"], puerto["lon"], 400)
-                puntos.sort(key=lambda p: p.get("distancia_km", 999))
-                scored  = await calcular_scores_zona(puntos[:50], especie, puerto["lat"], puerto["lon"])
-                cache_set(_ck, scored, TTL_SCORE)
-        except Exception:
-            grilla  = generar_grilla()
-            puntos  = filtrar_por_radio(grilla, puerto["lat"], puerto["lon"], 400)
-            puntos.sort(key=lambda p: p.get("distancia_km", 999))
-            scored  = await calcular_scores_zona(puntos[:50], especie, puerto["lat"], puerto["lon"])
-
-        mejores = seleccionar_mejores_zonas(
-            scored, top_n=max(req.top_zonas * len(barcos), 10), score_minimo=15.0
-        ) or scored[:len(barcos) * 2]
+            return {"status": "BLOQUEADO", "alerta": clima["alerta"], "mensaje": _mensaje_bloqueo(clima), "asignaciones": []}
 
         altura_olas = clima["mar"]["altura_olas_m"]
+        radios = {
+            b.id_embarcacion: calcular_radio_km(b.velocidad_promedio, b.autonomia_horas, combustible_pct)
+            for b in barcos
+        }
+        puntos = zonas_alcanzables(puerto, max(radios.values()))
+        puntos.sort(key=lambda p: p["distancia_km"])
+        scored = await calcular_scores_zona(puntos[:MAX_ZONAS_EVALUADAS], especie, puerto["lat"], puerto["lon"])
 
-        # Distribuir zonas entre embarcaciones (round-robin por score)
+        # El de menor alcance elige primero: los demás pueden irse más lejos
+        usadas: set[tuple] = set()
+        zonas_por_barco = {}
+        for barco in sorted(barcos, key=lambda b: radios[b.id_embarcacion]):
+            libres = [
+                z for z in zonas_permitidas(scored, especie, req.fecha, barco.capacidad_bodega)
+                if (z["lat"], z["lon"]) not in usadas
+                and z["distancia_km"] <= radios[barco.id_embarcacion]
+                and z.get("navegacion_segura", True)
+            ]
+            if not libres:
+                zonas_por_barco[barco.id_embarcacion] = []
+                continue
+            # Sector: la mejor zona libre y las vecinas con mejor puntaje, para que los barcos no se crucen
+            ancla = libres[0]
+            sector = sorted(
+                libres,
+                key=lambda z: haversine_km(ancla["lat"], ancla["lon"], z["lat"], z["lon"]) - z["fish_score"],
+            )[:req.top_zonas]
+            usadas |= {(z["lat"], z["lon"]) for z in sector}
+            zonas_por_barco[barco.id_embarcacion] = sector
+
+        corrientes = await obtener_corrientes(list(usadas))
         asignaciones = []
-        zonas_usadas: set[int] = set()
-
         for barco in barcos:
-            emb_dict = {
-                "velocidad_promedio": barco.velocidad_promedio,
-                "consumo_hora":       barco.consumo_hora,
-                "autonomia_horas":    barco.autonomia_horas,
-                "capacidad_bodega":   barco.capacidad_bodega,
-                "anio_fabricacion":   barco.anio_fabricacion,
-                "tripulacion_max":    barco.tripulacion_max,
-            }
-            radio_km = calcular_radio_km(
-                barco.velocidad_promedio, barco.autonomia_horas, req.combustible_pct
-            )
-            # Filtrar zonas no asignadas y alcanzables
-            zonas_barco = [
-                z for i, z in enumerate(mejores)
-                if i not in zonas_usadas
-                and z.get("distancia_km", 999) <= radio_km
-            ][:req.top_zonas]
-
-            for i, z in enumerate(mejores):
-                if id(z) in zonas_usadas:
-                    continue
-                if len(zonas_barco) >= req.top_zonas:
-                    break
-
-            zonas_ids = {id(z) for z in zonas_barco}
-            zonas_usadas |= zonas_ids
-
-            resultado = optimizar_ruta(
-                puerto=puerto,
-                zonas=zonas_barco,
-                embarcacion=emb_dict,
-                combustible_pct=req.combustible_pct,
-                especie=especie,
-                altura_olas=altura_olas,
-            ) if zonas_barco else None
-
+            zonas_barco = zonas_por_barco[barco.id_embarcacion]
+            temporada = estado_pesca(especie, req.fecha, puerto["lat"], barco.capacidad_bodega)
+            resultado = None
+            if zonas_barco:
+                resultado = optimizar_ruta(
+                    puerto=puerto,
+                    zonas=zonas_barco,
+                    embarcacion={
+                        "velocidad_promedio": barco.velocidad_promedio,
+                        "consumo_hora":       barco.consumo_hora,
+                        "autonomia_horas":    barco.autonomia_horas,
+                        "capacidad_bodega":   barco.capacidad_bodega,
+                        "anio_fabricacion":   barco.anio_fabricacion,
+                        "tripulacion_max":    barco.tripulacion_max,
+                    },
+                    combustible_pct=combustible_pct,
+                    especie=especie,
+                    altura_olas=altura_olas,
+                    corrientes=corrientes,
+                    max_paradas=req.top_zonas,
+                )
             asignaciones.append({
                 "id_embarcacion":  barco.id_embarcacion,
                 "nombre":          barco.nombre,
-                "zonas_asignadas": len(zonas_barco),
+                "zonas_asignadas": resultado["zonas_visitadas"] if resultado else 0,
+                "temporada":       temporada,
+                "motivo": None if resultado else (
+                    temporada["detalle"] if temporada["en_veda"]
+                    else "No quedan zonas a su alcance con este combustible."
+                ),
                 "resultado":       resultado,
             })
 
-        captura_total = sum(
-            a["resultado"].get("carga_estimada_tm", 0)
-            for a in asignaciones
-            if a["resultado"]
-        )
-
+        rutas = [a["resultado"] for a in asignaciones if a["resultado"]]
         return {
-            "status":         "OK",
-            "alerta":         clima["alerta"],
-            "embarcaciones":  len(barcos),
-            "captura_total_tm": round(captura_total, 2),
-            "asignaciones":   asignaciones,
+            "status":        "OK",
+            "alerta":        clima["alerta"],
+            "embarcaciones": len(barcos),
+            "combustible_total_l": round(sum(x["combustible_usado_l"] for x in rutas), 1),
+            "asignaciones":  asignaciones,
         }
 
     except HTTPException:
@@ -1636,11 +1719,7 @@ async def get_condiciones_cached(
             "zona":      {"latitud": lat, "longitud": lon, "especie": especie},
             "clima":     clima,
             "oceanografia": ocean,
-            "fish_score_preliminar": round(
-                ocean["scores"]["clorofila"]   * 0.35 +
-                ocean["scores"]["temperatura"] * 0.25 +
-                _score_clima(clima)            * 0.20, 1
-            ),
+            "fish_score_preliminar": _score_sin_distancia(ocean, clima),
         }
         try:
             from cache.redis_cache import cache_set
@@ -1672,35 +1751,39 @@ async def enviar_sos(
 ):
     """
     Envía alerta SOS con coordenadas GPS del pescador.
-    Registra el evento en BD y envía WhatsApp al número registrado en el perfil.
+    Registra el evento en BD y envía WhatsApp al contacto de emergencia del perfil.
+    NO avisa a la Capitanía de Puerto. Si no se envió, 'motivo' indica la causa:
+    SIN_CONTACTO o ENVIO_FALLIDO.
     """
     from models import EventoSOS
     evento = EventoSOS(
         id_usuario = current_user.id_usuario,
         lat        = req.lat,
         lon        = req.lon,
-        mensaje    = req.mensaje,
+        mensaje    = req.mensaje[:300] if req.mensaje else None,
         enviado_ok = False,
     )
     db.add(evento)
+    await db.commit()   # el SOS queda registrado aunque falle el envío
 
+    contacto = (current_user.contacto_emergencia or "").strip()
     enviado = False
     try:
         from services.whatsapp_service import enviar_alerta_whatsapp
         nombre   = current_user.nombre_completo or current_user.username
-        telefono = current_user.telefono
         maps_url = f"https://www.google.com/maps?q={req.lat},{req.lon}"
         msg = (
             f"🚨 EMERGENCIA SOS — FishRoute Pro\n"
             f"Pescador: {nombre}\n"
+            f"Teléfono: {current_user.telefono or 'no registrado'}\n"
             f"Posición: {req.lat:.4f}, {req.lon:.4f}\n"
             f"Mapa: {maps_url}\n"
         )
         if req.mensaje:
             msg += f"Mensaje: {req.mensaje}\n"
 
-        if telefono:
-            enviado = await asyncio.to_thread(enviar_alerta_whatsapp, telefono, msg)
+        if contacto:
+            enviado = await asyncio.to_thread(enviar_alerta_whatsapp, contacto, msg)
     except Exception as exc:
         logger.warning("WhatsApp SOS falló: %s", exc)
 
@@ -1710,6 +1793,7 @@ async def enviar_sos(
     return {
         "sos_registrado": True,
         "whatsapp_enviado": enviado,
+        "motivo": None if enviado else ("ENVIO_FALLIDO" if contacto else "SIN_CONTACTO"),
         "lat": req.lat,
         "lon": req.lon,
         "maps_url": f"https://www.google.com/maps?q={req.lat},{req.lon}",
@@ -1722,7 +1806,8 @@ async def enviar_sos(
 
 class BitacoraCreate(BaseModel):
     especie:        str
-    kilos:          float
+    kilos:          float = Field(ge=0, le=1_000_000)   # 0 = salida sin captura
+    id_ruta:        Optional[int]   = None   # ruta calculada de la que se regresa
     lat:            Optional[float] = None
     lon:            Optional[float] = None
     zona_nombre:    Optional[str]   = None
@@ -1764,6 +1849,7 @@ async def get_bitacora(
         "capturas": [
             {
                 "id":            c.id,
+                "id_ruta":       c.id_ruta,
                 "especie":       c.especie,
                 "kilos":         c.kilos,
                 "ingreso_estimado": round(c.kilos * c.precio_kg, 2) if c.precio_kg else None,
@@ -1785,21 +1871,30 @@ async def crear_entrada_bitacora(
     current_user: Usuario = Depends(get_current_user),
     db: AsyncSession      = Depends(get_db),
 ):
-    """Registra una captura en la bitácora personal del pescador."""
+    """
+    Registra una captura. Con 'id_ruta' también cierra esa ruta: su captura real
+    alimenta los reportes y las próximas estimaciones. Repetirla corrige la entrada anterior.
+    """
     from models import BitacoraCapturas
-    nueva = BitacoraCapturas(
-        id_usuario     = current_user.id_usuario,
-        id_embarcacion = req.id_embarcacion,
-        especie        = req.especie.upper(),
-        kilos          = req.kilos,
-        lat            = req.lat,
-        lon            = req.lon,
-        zona_nombre    = req.zona_nombre,
-        precio_kg      = req.precio_kg,
-        condicion_mar  = req.condicion_mar,
-        notas          = req.notas,
-    )
-    db.add(nueva)
+    especie, id_embarcacion = _validar_especie(req.especie), req.id_embarcacion
+    if req.id_ruta is not None:
+        ruta = (await db.execute(
+            select(HistorialRuta).where(HistorialRuta.id_ruta == req.id_ruta, _rutas_de(current_user))
+        )).scalar_one_or_none()
+        if not ruta:
+            raise HTTPException(status_code=404, detail="Ruta no encontrada")
+        ruta.captura_real_tm = req.kilos / 1000
+        id_embarcacion = ruta.id_embarcacion or id_embarcacion
+    await _validar_embarcacion_propia(db, id_embarcacion, current_user)
+    nueva = None
+    if req.id_ruta is not None:
+        nueva = await db.scalar(select(BitacoraCapturas).where(BitacoraCapturas.id_ruta == req.id_ruta))
+    if nueva is None:
+        nueva = BitacoraCapturas(id_usuario=current_user.id_usuario)
+        db.add(nueva)
+    datos = {**req.model_dump(exclude_none=True), "especie": especie, "id_embarcacion": id_embarcacion}
+    for campo, valor in datos.items():
+        setattr(nueva, campo, valor)
     await db.commit()
     await db.refresh(nueva)
     return {
@@ -1811,6 +1906,32 @@ async def crear_entrada_bitacora(
         "fecha":         nueva.fecha.isoformat() if nueva.fecha else None,
         "mensaje":       "Captura registrada en bitácora",
     }
+
+@router.delete("/bitacora/{id_captura}")
+async def eliminar_entrada_bitacora(
+    id_captura: int,
+    current_user: Usuario = Depends(get_current_user),
+    db: AsyncSession      = Depends(get_db),
+):
+    """Elimina una entrada de la bitácora propia."""
+    from models import BitacoraCapturas
+    result = await db.execute(
+        select(BitacoraCapturas).where(
+            BitacoraCapturas.id == id_captura,
+            BitacoraCapturas.id_usuario == current_user.id_usuario,
+        )
+    )
+    entrada = result.scalar_one_or_none()
+    if not entrada:
+        raise HTTPException(status_code=404, detail="Registro no encontrado")
+    if entrada.id_ruta is not None:   # la ruta vuelve a quedar pendiente de registrar
+        ruta = await db.get(HistorialRuta, entrada.id_ruta)
+        if ruta:
+            ruta.captura_real_tm = None
+    await db.delete(entrada)
+    await db.commit()
+    return {"mensaje": "Registro eliminado", "id": id_captura}
+
 
 @router.get("/bitacora/resumen")
 async def get_bitacora_resumen(
@@ -1903,9 +2024,8 @@ async def get_avistamientos_feed(
 
 class OnboardingData(BaseModel):
     zona_habitual:    str
-    especie_favorita: str
-    id_embarcacion:   Optional[str] = None
     tipo_pescador:    Optional[str] = None
+    anos_experiencia: Optional[int] = Field(None, ge=0, le=80)
 
 @router.post("/onboarding/completar")
 async def completar_onboarding(
@@ -1916,6 +2036,8 @@ async def completar_onboarding(
     """Guarda los datos de configuración inicial y marca onboarding como completo."""
     current_user.zona_habitual  = req.zona_habitual
     current_user.tipo_pescador  = req.tipo_pescador or current_user.tipo_pescador
+    if req.anos_experiencia is not None:
+        current_user.anos_experiencia = req.anos_experiencia
     current_user.onboarding_completo = True
     await db.commit()
     return {"onboarding_completo": True, "zona_habitual": req.zona_habitual}

@@ -43,7 +43,7 @@ async def obtener_mareas(lat: float, lon: float) -> dict:
             "hora":         t,
             "olas_m":       round(olas[i], 2)     if i < len(olas)      and olas[i]      is not None else None,
             "swell_m":      round(swell[i], 2)    if i < len(swell)     and swell[i]     is not None else None,
-            "corriente_ms": round(corriente[i], 2) if i < len(corriente) and corriente[i] is not None else None,
+            "corriente_ms": round(corriente[i] / 3.6, 2) if i < len(corriente) and corriente[i] is not None else None,
         })
 
     olas_vals = [h["olas_m"] for h in horas if h["olas_m"] is not None]

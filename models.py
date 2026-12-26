@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, JSON, Boolean
+from sqlalchemy import Column, Integer, String, Float, Date, DateTime, ForeignKey, JSON, Boolean
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from database import Base
@@ -28,6 +28,10 @@ class Usuario(Base):
     anos_experiencia  = Column(Integer, nullable=True)
     licencia_pesca    = Column(String(100), nullable=True)
     telefono          = Column(String(20), nullable=True)
+    contacto_emergencia = Column(String(20), nullable=True)   # recibe el WhatsApp del SOS
+    onboarding_completo = Column(Boolean, server_default="false", default=False)
+    avisos_whatsapp     = Column(Boolean, server_default="false", default=False)
+    ultimo_aviso        = Column(Date, nullable=True)   # día del último aviso de mar enviado
 
     mis_embarcaciones = relationship("Embarcacion", back_populates="owner")
 
@@ -56,6 +60,7 @@ class HistorialRuta(Base):
     __tablename__ = "historial_rutas"
     id_ruta            = Column(Integer, primary_key=True, index=True)
     id_embarcacion = Column(String(50), ForeignKey("embarcaciones.id_embarcacion"), nullable=True)
+    id_usuario         = Column(Integer, ForeignKey("usuarios.id_usuario"), nullable=True, index=True)
     fecha_calculo      = Column(DateTime(timezone=True), server_default=func.now())
     distancia_total_km = Column(Float)
     combustible_usado  = Column(Float)   # litros estimados
@@ -86,6 +91,13 @@ class Avistamiento(Base):
     votos       = Column(Integer, default=0)
     id_usuario  = Column(Integer, ForeignKey("usuarios.id_usuario"), nullable=True)
     foto_url    = Column(String(500), nullable=True)   # ruta relativa al archivo subido
+
+
+class VotoAvistamiento(Base):
+    """Un voto por usuario y avistamiento."""
+    __tablename__ = "votos_avistamiento"
+    id_avistamiento = Column(Integer, ForeignKey("avistamientos.id", ondelete="CASCADE"), primary_key=True)
+    id_usuario      = Column(Integer, ForeignKey("usuarios.id_usuario", ondelete="CASCADE"), primary_key=True)
 
 
 # 6. MENSAJES COMUNIDAD
@@ -140,6 +152,7 @@ class BitacoraCapturas(Base):
     id             = Column(Integer, primary_key=True, index=True)
     id_usuario     = Column(Integer, ForeignKey("usuarios.id_usuario"), nullable=False)
     id_embarcacion = Column(String(50), ForeignKey("embarcaciones.id_embarcacion"), nullable=True)
+    id_ruta        = Column(Integer, ForeignKey("historial_rutas.id_ruta", ondelete="SET NULL"), nullable=True)
     especie        = Column(String(50), nullable=False)
     kilos          = Column(Float, nullable=False)
     lat            = Column(Float, nullable=True)
