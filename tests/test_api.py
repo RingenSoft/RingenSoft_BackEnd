@@ -180,3 +180,118 @@ def test_salud_consulta_la_base(api):
     r = api.get("http://test/salud")
     assert r.status_code == 200
     assert r.json() == {"base_de_datos": "ok"}
+
+
+BARCO = {"nombre": "B", "capacidad_bodega": 10}
+
+
+def test_borrar_un_barco_conserva_rutas_y_capturas(api, usuarios):
+    ana, _ = usuarios
+    barco = api.post("embarcaciones", headers=ana, json=BARCO).json()["id_embarcacion"]
+    api.post("ruta-optima", headers=ana, json={**RUTA, "especie": "PERICO", "id_embarcacion": barco})
+    ruta = api.get("historial", headers=ana).json()["rutas"][0]["id"]
+    api.post("bitacora", headers=ana, json={"especie": "PERICO", "kilos": 700, "id_ruta": ruta})
+    mant = {"id_embarcacion": barco, "fecha": "2026-12-26", "descripcion": "Aceite", "proxima_revision": ""}
+    assert api.post("mantenimientos", headers=ana, json=mant).status_code == 200
+
+    assert api.delete(f"embarcaciones/{barco}", headers=ana).status_code == 200
+    assert barco not in [m["id_embarcacion"] for m in api.get("mantenimientos", headers=ana).json()]
+    guardada = next(r for r in api.get("historial", headers=ana).json()["rutas"] if r["id"] == ruta)
+    assert (guardada["captura_real"], guardada["id_embarcacion"]) == (0.7, None)
+    assert any(c["id_ruta"] == ruta for c in api.get("bitacora", headers=ana).json()["capturas"])
+
+
+def test_no_se_registran_datos_en_barcos_ajenos(api, usuarios):
+    ana, beto = usuarios
+    barco = api.post("embarcaciones", headers=ana, json=BARCO).json()["id_embarcacion"]
+    mant = {"id_embarcacion": barco, "fecha": "2026-12-26", "descripcion": "x"}
+    plan = {"nombre_viaje": "v", "puerto_id": "ILO", "especie": "BONITO", "fecha_salida": "2099-01-01", "id_embarcacion": barco}
+    assert api.post("mantenimientos", headers=beto, json=mant).status_code == 404
+    assert api.post("planes", headers=beto, json=plan).status_code == 404
+    assert api.post("planes", headers=ana, json=plan).status_code == 200
+
+
+@pytest.mark.parametrize("ruta,datos", [
+    ("embarcaciones", {**BARCO, "nombre": "x" * 101}),
+    ("embarcaciones", {**BARCO, "nombre": "  "}),
+    ("embarcaciones", {**BARCO, "nombre": "a\u0000b"}),
+    ("embarcaciones", {**BARCO, "velocidad_promedio": 45}),   # con más de 40 nudos no se podría calcular su ruta
+    ("mensajes", {"texto": "   "}),
+    ("mensajes", {"texto": "hola", "tipo": "x" * 30}),
+    ("avistamientos", {"especie": "BONITO", "zona": "z" * 101, "descripcion": "d"}),
+    ("bitacora", {"especie": "BONITO", "kilos": 3, "notas": "n" * 501}),
+    ("bitacora", {"especie": "BONITO", "kilos": 3, "id_ruta": 10**12}),
+    ("sos", {"lat": 200, "lon": 0}),
+])
+def test_datos_fuera_de_limite_dan_422(api, usuarios, ruta, datos):
+    assert api.post(ruta, headers=usuarios[0], json=datos).status_code == 422
+
+
+def test_las_dos_rutas_validan_la_embarcacion(api):
+    for ruta in ("ruta-optima", "rutas-comparadas"):
+        assert api.post(ruta, json={**RUTA, "especie": "PERICO", "velocidad_nudos": 900}).status_code == 422
+
+
+def test_id_enorme_no_es_un_error_del_servidor(api):
+    assert api.get("avistamientos/99999999999999/foto").status_code == 422
+
+
+def test_la_foto_se_guarda_en_la_base_y_se_borra_con_el_avistamiento(api, usuarios):
+    ana, beto = usuarios
+    imagen = b"\x89PNG\r\n\x1a\n" + b"0" * 50
+    a = api.post("avistamientos/con-foto", headers=ana, files={"foto": ("f.png", imagen, "image/png")},
+                 data={"especie": "BONITO", "zona": "ILO", "descripcion": "d"}).json()
+    foto = api.get("http://test" + a["foto_url"])
+    assert (foto.content, foto.headers["content-type"]) == (imagen, "image/png")
+    api.patch(f"avistamientos/{a['id']}/votar", headers=beto)
+    assert api.delete(f"avistamientos/{a['id']}", headers=beto).status_code == 404
+    assert api.delete(f"avistamientos/{a['id']}", headers=ana).status_code == 200
+    assert api.get("http://test" + a["foto_url"]).status_code == 404
+
+
+def test_chat_en_vivo_no_retiene_conexiones(api, usuarios):
+    from database import engine
+    ana, beto = usuarios
+    with api.websocket_connect("/api/v2/ws/chat") as ws:
+        assert ws.receive_json()["type"] == "history"
+        assert engine.pool.checkedout() == 0
+        m = api.post("mensajes", headers=ana, json={"texto": " hola "}).json()
+        assert (ws.receive_json()["texto"], m["texto"]) == ("hola", "hola")
+        assert api.delete(f"mensajes/{m['id']}", headers=beto).status_code == 404
+        api.delete(f"mensajes/{m['id']}", headers=ana)
+        assert ws.receive_json() == {"type": "borrado", "id": m["id"]}
+
+
+def test_ranking_suma_por_usuario(api, usuarios):
+    nombre = uuid.uuid4().hex
+    alta = {"username": nombre, "password": "clave-prueba", "nombre_completo": nombre, "telefono": "+51 999 888 777"}
+    r = api.post("auth/registro", json=alta).json()
+    yo = {"Authorization": f"Bearer {r['access_token']}"}
+    assert api.get("perfil", headers=yo).json()["telefono"] == "+51 999 888 777"
+    for kilos in (400_000, 600_000):
+        api.post("ruta-optima", headers=yo, json={**RUTA, "especie": "PERICO"})
+        ruta = api.get("historial/pendientes", headers=yo).json()["rutas"][0]["id"]
+        api.post("bitacora", headers=yo, json={"especie": "PERICO", "kilos": kilos, "id_ruta": ruta})
+    fila = next(f for f in api.get("rankings").json()["ranking"] if f["nombre"] == nombre)
+    assert (fila["total_capturas"], fila["total_rutas"], fila["mejor_captura"]) == (1000, 2, 600)
+    assert api.post("auth/registro", json=alta).status_code == 400
+    assert api.post("auth/login", json={"username": nombre + " ", "password": "clave-prueba"}).status_code == 200
+
+
+def test_el_limite_de_peticiones_es_por_usuario_y_no_por_proxy(monkeypatch):
+    from starlette.requests import Request
+    peticion = Request({"type": "http", "headers": [(b"cf-connecting-ip", b"1.2.3.4")], "client": ("10.0.0.1", 1)})
+    assert routes_v2._ip_cliente(peticion) == "10.0.0.1"   # fuera de Render la cabecera se puede falsificar
+    monkeypatch.setenv("RENDER", "true")
+    assert routes_v2._ip_cliente(peticion) == "1.2.3.4"
+
+
+def test_conexion_cerrada_por_la_base_se_repone(api, monkeypatch):
+    import database
+    monkeypatch.setattr(database, "SEGUNDOS_SIN_COMPROBAR", 0)
+
+    async def cortar():
+        async with database.engine.connect() as c:
+            await (await c.get_raw_connection()).driver_connection.close()
+    api.portal.call(cortar)
+    assert api.get("mensajes").status_code == 200

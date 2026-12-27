@@ -1,5 +1,6 @@
 import os
 import logging
+import secrets
 import bcrypt
 from jose import jwt, JWTError
 from datetime import datetime, timedelta
@@ -13,7 +14,11 @@ SECRET_KEY = os.getenv("SECRET_KEY", _DEFAULT_KEY)
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24  # 24 horas de sesión
 
-if SECRET_KEY == _DEFAULT_KEY:
+if SECRET_KEY == _DEFAULT_KEY and (os.getenv("RENDER") or os.getenv("RAILWAY_ENVIRONMENT")):
+    # La clave por defecto es pública: con ella cualquiera podría firmar sesiones ajenas
+    SECRET_KEY = secrets.token_urlsafe(48)
+    logger.error("SECRET_KEY no está configurada: se usa una temporal y las sesiones se cierran en cada reinicio.")
+elif SECRET_KEY == _DEFAULT_KEY:
     logger.warning(
         "SECRET_KEY no está configurada. Usando clave de desarrollo. "
         "Configura la variable de entorno SECRET_KEY antes de desplegar en producción."

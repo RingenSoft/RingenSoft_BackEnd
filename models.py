@@ -1,5 +1,5 @@
-from sqlalchemy import Column, Integer, String, Float, Date, DateTime, ForeignKey, JSON, Boolean
-from sqlalchemy.orm import relationship
+from sqlalchemy import Column, Integer, String, Float, Date, DateTime, ForeignKey, JSON, Boolean, LargeBinary
+from sqlalchemy.orm import deferred, relationship
 from sqlalchemy.sql import func
 from database import Base
 
@@ -75,7 +75,7 @@ class HistorialRuta(Base):
     zonas_visitadas_num  = Column(Integer, nullable=True)
     tiempo_total_horas   = Column(Float, nullable=True)
     clorofila_promedio   = Column(Float, nullable=True)
-    ruta_json            = Column(JSON, nullable=True)   # lista completa de nodos
+    ruta_json            = deferred(Column(JSON, nullable=True))   # todos los nodos: pesa, solo se lee si se pide
 
     embarcacion = relationship("Embarcacion")
 
@@ -90,7 +90,15 @@ class Avistamiento(Base):
     fecha       = Column(DateTime(timezone=True), server_default=func.now())
     votos       = Column(Integer, default=0)
     id_usuario  = Column(Integer, ForeignKey("usuarios.id_usuario"), nullable=True)
-    foto_url    = Column(String(500), nullable=True)   # ruta relativa al archivo subido
+    foto_url    = Column(String(500), nullable=True)   # ruta relativa de la foto
+
+
+class FotoAvistamiento(Base):
+    """La foto va en la base: el disco de Render se borra en cada despliegue."""
+    __tablename__ = "fotos_avistamiento"
+    id_avistamiento = Column(Integer, ForeignKey("avistamientos.id", ondelete="CASCADE"), primary_key=True)
+    contenido       = Column(LargeBinary, nullable=False)
+    tipo            = Column(String(20), nullable=False)
 
 
 class VotoAvistamiento(Base):
