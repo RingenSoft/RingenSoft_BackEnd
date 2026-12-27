@@ -3,6 +3,7 @@ name: Keep Backend Alive
 on:
   schedule:
     - cron: '*/10 * * * *'
+    - cron: '17 13 * * *'   # una vez al día: consulta a la base
   workflow_dispatch:
 
 permissions:
@@ -18,6 +19,11 @@ jobs:
           curl -sf --max-time 60 https://ringensoft-backend.onrender.com/ \
             && echo "Backend respondió OK" \
             || echo "Backend estaba durmiendo — solicitud de wake-up enviada"
+
+      # Supabase pausa los proyectos gratuitos sin uso. Si falla, GitHub avisa por correo
+      - name: Consultar la base de datos
+        if: github.event.schedule == '17 13 * * *' || github.event_name == 'workflow_dispatch'
+        run: curl -sSf --max-time 90 --retry 4 --retry-delay 20 --retry-all-errors https://ringensoft-backend.onrender.com/salud
 
       # GitHub desactiva los cron tras 60 días sin commits; reactivarlo reinicia ese plazo
       - name: Mantener activo este workflow
