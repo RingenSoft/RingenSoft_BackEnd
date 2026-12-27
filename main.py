@@ -3,7 +3,7 @@ import os
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -109,3 +109,15 @@ app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
 @app.get("/")
 async def root():
     return {"status": "FishRoute Pro API v2 funcionando"}
+
+
+@app.get("/salud")
+async def salud():
+    """Consulta mínima a la base: confirma que responde y evita que Supabase la pause por falta de uso."""
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(sqlalchemy.text("SELECT 1"))
+    except Exception:
+        logger.exception("La base de datos no responde")
+        raise HTTPException(status_code=503, detail="La base de datos no responde")
+    return {"base_de_datos": "ok"}

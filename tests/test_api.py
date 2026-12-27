@@ -174,3 +174,9 @@ def test_solo_el_dueno_borra_su_bitacora(api, usuarios):
     entrada = api.post("bitacora", headers=ana, json={"especie": "BONITO", "kilos": 5}).json()["id"]
     assert api.delete(f"bitacora/{entrada}", headers=beto).status_code == 404
     assert api.delete(f"bitacora/{entrada}", headers=ana).status_code == 200
+
+
+def test_salud_consulta_la_base(api):
+    r = api.get("http://test/salud")
+    assert r.status_code == 200
+    assert r.json() == {"base_de_datos": "ok"}
