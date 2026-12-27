@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import re
+import secrets
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from fastapi import APIRouter, HTTPException, Query, Depends, Request, Response, UploadFile, File, Form, WebSocket, WebSocketDisconnect
@@ -20,7 +21,7 @@ import auth
 logger = logging.getLogger(__name__)
 from models import (
     Usuario, Embarcacion, HistorialRuta, Avistamiento, BitacoraCapturas, FotoAvistamiento, PlanViaje, Mantenimiento,
-    MensajeComunidad, VotoAvistamiento,
+    MensajeComunidad, SolicitudContacto, VotoAvistamiento,
 )
 from services.weather_service import obtener_condiciones_mar
 from services.captura_service import estimar_captura
@@ -100,6 +101,25 @@ async def get_usuario_opcional(
 ) -> Optional[Usuario]:
     """Usuario autenticado, o None si la petición no trae token."""
     return await get_current_user(credentials, db) if credentials else None
+
+
+def _rol(usuario: Usuario) -> str:
+    """ADMIN para los usuarios de la variable ADMIN_USUARIOS (separados por comas)."""
+    admins = {u.strip() for u in os.getenv("ADMIN_USUARIOS", "").split(",") if u.strip()}
+    return "ADMIN" if usuario.username in admins else usuario.rol
+
+
+async def solo_admin(usuario: Usuario = Depends(get_current_user)) -> Usuario:
+    if _rol(usuario) != "ADMIN":
+        raise HTTPException(status_code=403, detail="Solo para administradores")
+    return usuario
+
+
+async def cuenta_real(usuario: Usuario = Depends(get_current_user)) -> Usuario:
+    """La comunidad es pública: las cuentas de demostración la ven, pero no escriben en ella."""
+    if usuario.rol == "DEMO":
+        raise HTTPException(status_code=403, detail="En la demostración no se publica en la comunidad. Crea tu cuenta para participar.")
+    return usuario
 
 
 # --- PROPIEDAD DE DATOS ---
@@ -579,7 +599,7 @@ async def login(request: Request, req: LoginRequest, db: AsyncSession = Depends(
         "access_token":  token,
         "token_type":    "bearer",
         "nombre":        user.nombre_completo,
-        "rol":           user.rol,
+        "rol":           _rol(user),
         "id_usuario":    user.id_usuario,
         "zona_habitual": user.zona_habitual,
     }
@@ -976,7 +996,7 @@ async def get_avistamientos(db: AsyncSession = Depends(get_db)):
 @router.post("/avistamientos")
 async def crear_avistamiento(
     req: AvistamientoCreate,
-    current_user: Usuario = Depends(get_current_user),
+    current_user: Usuario = Depends(cuenta_real),
     db: AsyncSession = Depends(get_db)
 ):
     """Publica un nuevo avistamiento de cardumen."""
@@ -1021,7 +1041,7 @@ async def get_foto_avistamiento(id_avistamiento: int, db: AsyncSession = Depends
 async def votar_avistamiento(
     request: Request,
     id_avistamiento: int,
-    current_user: Usuario = Depends(get_current_user),
+    current_user: Usuario = Depends(cuenta_real),
     db: AsyncSession = Depends(get_db)
 ):
     """Incrementa el contador de votos de un avistamiento. Requiere autenticación."""
@@ -1273,7 +1293,7 @@ async def get_perfil(
         "id_usuario":       current_user.id_usuario,
         "username":         current_user.username,
         "nombre_completo":  current_user.nombre_completo,
-        "rol":              current_user.rol,
+        "rol":              _rol(current_user),
         "zona_habitual":    current_user.zona_habitual,
         "tipo_pescador":    current_user.tipo_pescador,
         "anos_experiencia": current_user.anos_experiencia,
@@ -1310,7 +1330,7 @@ async def get_rankings(db: AsyncSession = Depends(get_db)):
             sqlfunc.max(HistorialRuta.captura_real_tm),
         )
         .join(Usuario, HistorialRuta.id_usuario == Usuario.id_usuario)
-        .where(HistorialRuta.captura_real_tm.isnot(None))
+        .where(HistorialRuta.captura_real_tm.isnot(None), Usuario.rol != "DEMO")
         .group_by(Usuario.id_usuario, Usuario.nombre_completo)
         .order_by(total.desc())
         .limit(10)
@@ -1360,7 +1380,7 @@ async def get_mensajes(db: AsyncSession = Depends(get_db)):
 async def crear_mensaje(
     request: Request,
     req: MensajeCreate,
-    current_user: Usuario = Depends(get_current_user),
+    current_user: Usuario = Depends(cuenta_real),
     db: AsyncSession = Depends(get_db)
 ):
     """Publica un mensaje en el chat comunitario."""
@@ -1461,7 +1481,7 @@ async def crear_avistamiento_con_foto(
     zona:        _texto(100, 1) = Form(...),
     descripcion: _texto(500, 1) = Form(...),
     foto:        UploadFile = File(None),
-    current_user: Usuario   = Depends(get_current_user),
+    current_user: Usuario   = Depends(cuenta_real),
     db: AsyncSession        = Depends(get_db),
 ):
     """Publica un avistamiento con foto opcional (JPEG, PNG, WebP o GIF, máx. 2 MB). Usa multipart/form-data."""
@@ -2055,3 +2075,126 @@ async def estado_onboarding(
         "tiene_telefono":      bool(current_user.telefono),
         "tiene_zona":          bool(current_user.zona_habitual),
     }
+
+
+# ═══════════════════════════════════════════════════════════════════
+# CONTACTO — solicitudes de demostración de la página pública
+# ═══════════════════════════════════════════════════════════════════
+
+class ContactoCreate(BaseModel):
+    nombre:        _texto(100, 2)
+    telefono:      Annotated[_texto(20, 1), AfterValidator(_telefono_valido)]
+    correo:        Optional[_texto(120)] = None
+    puerto:        Optional[_texto(20)]  = None
+    embarcaciones: Optional[int] = Field(None, ge=1, le=10_000)
+    mensaje:       Optional[_texto(1000)] = None
+    acepta:        Literal[True]   # consentimiento para usar sus datos y responderle
+    sitio_web:     str = ""        # campo invisible: solo lo rellenan los robots
+
+    @field_validator("correo")
+    @classmethod
+    def _correo_valido(cls, v: Optional[str]) -> Optional[str]:
+        if v and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", v):
+            raise ValueError("El correo no es válido")
+        return v or None
+
+async def _crear_demo(db: AsyncSession, puerto: Optional[str]) -> dict:
+    """Cuenta de demostración propia de cada visitante, con datos de ejemplo. Su sesión dura 24 horas."""
+    usuario = Usuario(
+        username            = f"demo-{uuid.uuid4().hex}",
+        password_hash       = await asyncio.to_thread(auth.encriptar_password, secrets.token_urlsafe(32)),
+        nombre_completo     = "Demostración",
+        rol                 = "DEMO",
+        zona_habitual       = puerto if puerto and get_puerto(puerto) else "CHIMBOTE",
+        onboarding_completo = True,
+    )
+    db.add(usuario)
+    await db.flush()
+    barcos = [
+        Embarcacion(
+            id_embarcacion=f"D-{usuario.id_usuario}-{i}", nombre=nombre, capacidad_bodega=bodega,
+            autonomia_horas=autonomia, velocidad_promedio=10.0, consumo_hora=consumo, owner_id=usuario.id_usuario,
+        )
+        for i, (nombre, bodega, autonomia, consumo) in enumerate(
+            (("Santa Rosa (ejemplo)", 12, 48, 18), ("Don Lucho (ejemplo)", 28, 60, 24)), 1)
+    ]
+    db.add_all(barcos)
+    await db.flush()
+    # Tres regresos: con ellos la captura esperada ya se calcula
+    db.add_all(
+        BitacoraCapturas(
+            id_usuario=usuario.id_usuario, id_embarcacion=barcos[0].id_embarcacion, especie="PERICO",
+            kilos=kilos, precio_kg=9.0, notas="Dato de ejemplo",
+        )
+        for kilos in (1800, 2600, 2200)
+    )
+    return {
+        "access_token":  auth.crear_access_token({"sub": usuario.username}),
+        "token_type":    "bearer",
+        "nombre":        usuario.nombre_completo,
+        "rol":           usuario.rol,
+        "id_usuario":    usuario.id_usuario,
+        "zona_habitual": usuario.zona_habitual,
+    }
+
+
+@router.post("/contacto")
+@limiter.limit("5/hour")
+async def crear_solicitud_contacto(request: Request, req: ContactoCreate, db: AsyncSession = Depends(get_db)):
+    """Guarda los datos de quien pide una demostración y le abre una. No requiere cuenta."""
+    if req.sitio_web:
+        return {"mensaje": "Solicitud recibida", "demo": None}
+    db.add(SolicitudContacto(**req.model_dump(exclude={"acepta", "sitio_web"})))
+    await db.commit()   # el contacto queda guardado aunque falle la demostración
+    try:
+        demo = await _crear_demo(db, req.puerto)
+        await db.commit()
+    except Exception:
+        logger.exception("No se pudo crear la demostración")
+        demo = None
+    return {"mensaje": "Solicitud recibida", "demo": demo}
+
+@router.get("/solicitudes")
+async def get_solicitudes(_: Usuario = Depends(solo_admin), db: AsyncSession = Depends(get_db)):
+    """Solicitudes de contacto, las más recientes primero. Solo administradores."""
+    result = await db.execute(select(SolicitudContacto).order_by(SolicitudContacto.id.desc()).limit(200))
+    return [
+        {
+            "id":            s.id,
+            "nombre":        s.nombre,
+            "telefono":      s.telefono,
+            "correo":        s.correo,
+            "puerto":        s.puerto,
+            "embarcaciones": s.embarcaciones,
+            "mensaje":       s.mensaje,
+            "estado":        s.estado,
+            "fecha":         s.fecha.isoformat() if s.fecha else None,
+        }
+        for s in result.scalars().all()
+    ]
+
+class SolicitudUpdate(BaseModel):
+    estado: Literal["NUEVA", "CONTACTADA", "CERRADA"]
+
+@router.patch("/solicitudes/{id_solicitud}")
+async def actualizar_solicitud(
+    id_solicitud: int, req: SolicitudUpdate, _: Usuario = Depends(solo_admin), db: AsyncSession = Depends(get_db)
+):
+    cambio = await db.execute(
+        update(SolicitudContacto).where(SolicitudContacto.id == id_solicitud).values(estado=req.estado)
+    )
+    if not cambio.rowcount:
+        raise HTTPException(status_code=404, detail="Solicitud no encontrada")
+    await db.commit()
+    return {"id": id_solicitud, "estado": req.estado}
+
+@router.delete("/solicitudes/{id_solicitud}")
+async def eliminar_solicitud(
+    id_solicitud: int, _: Usuario = Depends(solo_admin), db: AsyncSession = Depends(get_db)
+):
+    """Borra los datos de la persona, por ejemplo si pide que se eliminen."""
+    borrado = await db.execute(delete(SolicitudContacto).where(SolicitudContacto.id == id_solicitud))
+    if not borrado.rowcount:
+        raise HTTPException(status_code=404, detail="Solicitud no encontrada")
+    await db.commit()
+    return {"mensaje": "Solicitud eliminada", "id": id_solicitud}
