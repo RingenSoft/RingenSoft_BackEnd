@@ -118,7 +118,7 @@ async def solo_admin(usuario: Usuario = Depends(get_current_user)) -> Usuario:
 async def cuenta_real(usuario: Usuario = Depends(get_current_user)) -> Usuario:
     """La comunidad es pública: las cuentas de demostración la ven, pero no escriben en ella."""
     if usuario.rol == "DEMO":
-        raise HTTPException(status_code=403, detail="En la demostración no se publica en la comunidad. Crea tu cuenta para participar.")
+        raise HTTPException(status_code=403, detail="En la demostración no se publica en la comunidad. Podrás hacerlo con tu cuenta.")
     return usuario
 
 
