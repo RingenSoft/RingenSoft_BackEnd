@@ -320,3 +320,26 @@ def test_solicitudes_de_contacto_solo_las_ve_el_admin(api, usuarios, monkeypatch
     assert api.patch(f"solicitudes/{s['id']}", headers=beto, json={"estado": "CONTACTADA"}).status_code == 200
     assert api.delete(f"solicitudes/{s['id']}", headers=beto).status_code == 200
     assert api.delete(f"solicitudes/{s['id']}", headers=beto).status_code == 404
+
+
+def test_el_formulario_abre_una_demostracion_propia(api):
+    datos = {"nombre": "Ana", "telefono": "999888777", "puerto": "ILO", "acepta": True}
+    una, otra = (api.post("contacto", json=datos).json()["demo"] for _ in range(2))
+    assert una["id_usuario"] != otra["id_usuario"] and una["zona_habitual"] == "ILO"
+    yo = {"Authorization": f"Bearer {una['access_token']}"}
+    barcos = api.get("embarcaciones", headers=yo).json()
+    assert len(barcos) == 2
+    r = api.post("ruta-optima", headers=yo, json={
+        **RUTA, "especie": "PERICO", "capacidad_bodega": 12, "id_embarcacion": barcos[0]["id_embarcacion"]}).json()
+    assert r["resultado"]["captura"]["origen"] == "TUS_VIAJES"
+
+    # No escribe en la comunidad ni aparece en el ranking
+    assert api.post("mensajes", headers=yo, json={"texto": "hola"}).status_code == 403
+    aviso = {"especie": "BONITO", "zona": "ILO", "descripcion": "d"}
+    assert api.post("avistamientos", headers=yo, json=aviso).status_code == 403
+    assert api.post("avistamientos/con-foto", headers=yo, data=aviso).status_code == 403
+    ruta = api.get("historial/pendientes", headers=yo).json()["rutas"][0]["id"]
+    api.post("bitacora", headers=yo, json={"especie": "PERICO", "kilos": 900_000, "id_ruta": ruta})
+    assert una["id_usuario"] not in [f["id_usuario"] for f in api.get("rankings").json()["ranking"]]
+    assert api.get("solicitudes", headers=yo).status_code == 403
+    assert api.post("contacto", json={**datos, "sitio_web": "x"}).json()["demo"] is None
