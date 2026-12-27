@@ -272,6 +272,10 @@ def test_ranking_suma_por_usuario(api, usuarios):
         api.post("ruta-optima", headers=yo, json={**RUTA, "especie": "PERICO"})
         ruta = api.get("historial/pendientes", headers=yo).json()["rutas"][0]["id"]
         api.post("bitacora", headers=yo, json={"especie": "PERICO", "kilos": kilos, "id_ruta": ruta})
+    api.post("ruta-optima", headers=yo, json={**RUTA, "especie": "JUREL"})
+    est = api.get("estadisticas", headers=yo).json()
+    assert (est["total"], est["capturas_reales"], est["captura_total_tm"]) == (3, 2, 1000)
+    assert {e["especie"]: e["rutas"] for e in est["por_especie"]} == {"PERICO": 2, "JUREL": 1}
     fila = next(f for f in api.get("rankings").json()["ranking"] if f["nombre"] == nombre)
     assert (fila["total_capturas"], fila["total_rutas"], fila["mejor_captura"]) == (1000, 2, 600)
     assert api.post("auth/registro", json=alta).status_code == 400

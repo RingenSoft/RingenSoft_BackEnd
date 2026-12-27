@@ -858,46 +858,28 @@ async def get_estadisticas(
 ):
     """Estadísticas agregadas de las rutas del usuario autenticado."""
     propias = _rutas_de(current_user)
-    # Conteo total y capturas reales via SQL — sin cargar todos los registros
-    total_result = await db.execute(select(sqlfunc.count(HistorialRuta.id_ruta)).where(propias))
-    total = total_result.scalar() or 0
-
-    capturas_result = await db.execute(
-        select(sqlfunc.count(HistorialRuta.id_ruta))
-        .where(propias, HistorialRuta.captura_real_tm.isnot(None))
-    )
-    capturas_reales = capturas_result.scalar() or 0
-
-    if total == 0:
-        return {"total": 0, "por_especie": [], "top_rutas": [], "capturas_reales": 0}
-
-    # Agregados por especie via SQL
-    especie_result = await db.execute(
+    # Una sola consulta por especie; los totales salen de sumar sus filas
+    filas = (await db.execute(
         select(
             HistorialRuta.especie_objetivo,
             sqlfunc.count(HistorialRuta.id_ruta).label("rutas"),
-            sqlfunc.coalesce(sqlfunc.sum(HistorialRuta.distancia_total_km), 0).label("km_total"),
-            sqlfunc.coalesce(sqlfunc.sum(HistorialRuta.captura_real_tm), 0).label("captura_total"),
-        ).where(propias).group_by(HistorialRuta.especie_objetivo)
-    )
-    por_especie = [
-        {
-            "especie":     row.especie_objetivo or "DESCONOCIDA",
-            "rutas":       row.rutas,
-            "km_total":    round(float(row.km_total), 1),
-            "captura_total": round(float(row.captura_total), 2),
-        }
-        for row in especie_result.all()
-    ]
-
-    # Totales globales via SQL
-    totales_result = await db.execute(
-        select(
+            sqlfunc.count(HistorialRuta.captura_real_tm).label("con_captura"),
             sqlfunc.coalesce(sqlfunc.sum(HistorialRuta.distancia_total_km), 0).label("km"),
             sqlfunc.coalesce(sqlfunc.sum(HistorialRuta.captura_real_tm), 0).label("captura"),
-        ).where(propias)
-    )
-    totales = totales_result.one()
+        ).where(propias).group_by(HistorialRuta.especie_objetivo)
+    )).all()
+    if not filas:
+        return {"total": 0, "por_especie": [], "top_rutas": [], "capturas_reales": 0}
+
+    por_especie = [
+        {
+            "especie":     f.especie_objetivo or "DESCONOCIDA",
+            "rutas":       f.rutas,
+            "km_total":    round(float(f.km), 1),
+            "captura_total": round(float(f.captura), 2),
+        }
+        for f in filas
+    ]
 
     # Top 5 por distancia y últimas 20 — limitadas
     top_result = await db.execute(
@@ -930,10 +912,10 @@ async def get_estadisticas(
         return d
 
     return {
-        "total":          total,
-        "km_total":       round(float(totales.km), 1),
-        "captura_total_tm": round(float(totales.captura), 2),
-        "capturas_reales": capturas_reales,
+        "total":          sum(f.rutas for f in filas),
+        "km_total":       round(float(sum(f.km for f in filas)), 1),
+        "captura_total_tm": round(float(sum(f.captura for f in filas)), 2),
+        "capturas_reales": sum(f.con_captura for f in filas),
         "por_especie":    por_especie,
         "top_rutas":      [_ruta_dict(r) for r in top_rutas],
         "ultimas_rutas":  [_ruta_dict(r, include_fish=True) for r in ultimas],
