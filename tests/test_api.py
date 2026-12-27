@@ -299,3 +299,24 @@ def test_conexion_cerrada_por_la_base_se_repone(api, monkeypatch):
             await (await c.get_raw_connection()).driver_connection.close()
     api.portal.call(cortar)
     assert api.get("mensajes").status_code == 200
+
+
+def test_solicitudes_de_contacto_solo_las_ve_el_admin(api, usuarios, monkeypatch):
+    nombre = uuid.uuid4().hex
+    datos = {"nombre": nombre, "telefono": "+51 999 888 777", "correo": "", "embarcaciones": 3, "acepta": True}
+    assert api.post("contacto", json=datos).status_code == 200
+    assert api.post("contacto", json={**datos, "sitio_web": "http://spam"}).status_code == 200   # robot: no se guarda
+    for mal in ({"telefono": "abc"}, {"telefono": ""}, {"correo": "x"}, {"acepta": False}, {"nombre": " "}):
+        assert api.post("contacto", json={**datos, **mal}).status_code == 422
+
+    beto = usuarios[1]
+    assert api.get("solicitudes").status_code == 403
+    assert api.get("solicitudes", headers=beto).status_code == 403
+    monkeypatch.setenv("ADMIN_USUARIOS", "otro, " + api.get("perfil", headers=beto).json()["username"])
+    assert api.get("perfil", headers=beto).json()["rol"] == "ADMIN"
+    assert api.get("solicitudes", headers=usuarios[0]).status_code == 403
+    [s] = [x for x in api.get("solicitudes", headers=beto).json() if x["nombre"] == nombre]
+    assert (s["estado"], s["correo"]) == ("NUEVA", None)
+    assert api.patch(f"solicitudes/{s['id']}", headers=beto, json={"estado": "CONTACTADA"}).status_code == 200
+    assert api.delete(f"solicitudes/{s['id']}", headers=beto).status_code == 200
+    assert api.delete(f"solicitudes/{s['id']}", headers=beto).status_code == 404

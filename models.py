@@ -187,3 +187,17 @@ class EventoSOS(Base):
     fecha      = Column(DateTime(timezone=True), server_default=func.now())
 
     usuario = relationship("Usuario")
+
+
+# 10. SOLICITUDES DE CONTACTO (página pública)
+class SolicitudContacto(Base):
+    __tablename__ = "solicitudes_contacto"
+    id            = Column(Integer, primary_key=True, index=True)
+    nombre        = Column(String(100), nullable=False)
+    telefono      = Column(String(20), nullable=False)
+    correo        = Column(String(120), nullable=True)
+    puerto        = Column(String(20), nullable=True)
+    embarcaciones = Column(Integer, nullable=True)
+    mensaje       = Column(String(1000), nullable=True)
+    estado        = Column(String(20), nullable=False, default="NUEVA")
+    fecha         = Column(DateTime(timezone=True), server_default=func.now())
