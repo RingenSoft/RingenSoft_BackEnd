@@ -4,21 +4,24 @@ import os
 import re
 import uuid
 from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
-from fastapi import APIRouter, HTTPException, Query, Depends, Request, UploadFile, File, Form, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel, Field, field_validator
-from typing import List, Literal, Optional
+from fastapi import APIRouter, HTTPException, Query, Depends, Request, Response, UploadFile, File, Form, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, AfterValidator, Field, StringConstraints, field_validator
+from typing import Annotated, List, Literal, Optional
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, or_, func as sqlfunc
+from sqlalchemy import delete, select, or_, update, func as sqlfunc
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.dialects.postgresql import insert
-from database import get_db
+from database import AsyncSessionLocal, get_db
 import auth
 
 logger = logging.getLogger(__name__)
-from models import Usuario, Embarcacion, HistorialRuta, Avistamiento, PlanViaje, Mantenimiento, MensajeComunidad, VotoAvistamiento
+from models import (
+    Usuario, Embarcacion, HistorialRuta, Avistamiento, BitacoraCapturas, FotoAvistamiento, PlanViaje, Mantenimiento,
+    MensajeComunidad, VotoAvistamiento,
+)
 from services.weather_service import obtener_condiciones_mar
 from services.captura_service import estimar_captura
 from services.ocean_service import ESPECIES_VALIDAS, obtener_datos_zona
@@ -31,12 +34,21 @@ from services.currents_service import obtener_corrientes
 from services.vedas_service import estado_pesca, zonas_permitidas
 
 router = APIRouter(prefix="/api/v2", tags=["v2"])
-limiter = Limiter(key_func=get_remote_address)
 
-UPLOADS_DIR = Path("uploads/avistamientos")
-UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-ALLOWED_IMG_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
-MAX_IMG_BYTES = 5 * 1024 * 1024  # 5 MB
+
+def _ip_cliente(request: Request) -> str:
+    """
+    IP real para los límites de peticiones. En Render todas llegan desde su proxy: sin esto
+    el límite sería compartido entre todos los usuarios. Cloudflare siempre reescribe esta
+    cabecera, pero fuera de Render cualquiera podría inventarla.
+    """
+    ip = request.headers.get("cf-connecting-ip") if os.getenv("RENDER") else None
+    return ip or get_remote_address(request)
+
+
+limiter = Limiter(key_func=_ip_cliente)
+
+MAX_IMG_BYTES = 2 * 1024 * 1024  # la app reduce la foto antes de enviarla
 
 
 # --- WebSocket manager (chat en tiempo real) ---
@@ -118,16 +130,16 @@ def _mensaje_bloqueo(clima: dict) -> str:
     return "No hay datos de clima en este momento: no se puede confirmar que sea seguro salir. Intenta de nuevo en unos minutos."
 
 
-def _extension_imagen(contenido: bytes) -> Optional[str]:
-    """Extensión según los primeros bytes del archivo; None si no es una imagen permitida."""
+def _tipo_imagen(contenido: bytes) -> Optional[str]:
+    """Tipo según los primeros bytes del archivo; None si no es una imagen permitida."""
     if contenido.startswith(b"\xff\xd8\xff"):
-        return ".jpg"
+        return "image/jpeg"
     if contenido.startswith(b"\x89PNG\r\n\x1a\n"):
-        return ".png"
+        return "image/png"
     if contenido.startswith((b"GIF87a", b"GIF89a")):
-        return ".gif"
+        return "image/gif"
     if contenido[:4] == b"RIFF" and contenido[8:12] == b"WEBP":
-        return ".webp"
+        return "image/webp"
     return None
 
 
@@ -136,6 +148,21 @@ ZONA_PERU = timezone(timedelta(hours=-5))
 MAX_ZONAS_EVALUADAS = 200
 ZONAS_CANDIDATAS = 40    # mejores zonas entre las que elige cada modo de ruta
 MAX_PARADAS = 10
+
+
+def _texto(maximo: int, minimo: int = 0):
+    """Texto sin espacios sobrantes y del largo que admite su columna."""
+    return Annotated[str, StringConstraints(strip_whitespace=True, min_length=minimo, max_length=maximo)]
+
+
+# Límites de una embarcación: los mismos al guardarla y al calcular su ruta
+Bodega     = Annotated[float, Field(ge=0.5, le=500)]
+Velocidad  = Annotated[float, Field(ge=1, le=40)]
+Consumo    = Annotated[float, Field(ge=1, le=500)]
+Autonomia  = Annotated[float, Field(ge=2, le=240)]
+Tripulacion = Annotated[int, Field(ge=1, le=100)]
+Anio       = Annotated[int, Field(ge=1950, le=2100)]
+IdFila     = Annotated[int, Field(ge=1, le=2**31 - 1)]
 MENSAJE_SIN_ZONAS = (
     "No hay zonas de pesca alcanzables: con esta autonomía y combustible la embarcación no llega "
     "a la zona permitida (desde 5 millas de la costa) y vuelve."
@@ -145,7 +172,7 @@ MENSAJE_SIN_ZONAS = (
 class RutaRequest(BaseModel):
     id_puerto:        str
     especie:          str = "ANCHOVETA"
-    combustible_pct:  float = 1.0    # 0.0 a 1.0 (100% = tanque lleno)
+    combustible_pct:  float = Field(1.0, allow_inf_nan=False)   # 0.0 a 1.0 (100% = tanque lleno)
     velocidad_nudos:  Optional[float] = None
     autonomia_horas:  Optional[float] = None
     consumo_hora:     Optional[float] = None
@@ -155,6 +182,38 @@ class RutaRequest(BaseModel):
     top_zonas:        int = 5
     id_embarcacion:   Optional[str]   = None   # saved to history when provided
     fecha:            Optional[date]  = None   # día de salida; hoy si no se indica
+
+
+def _perfil_embarcacion(req: RutaRequest) -> dict:
+    """Datos del barco para el cálculo, con valores por defecto; 422 si no son posibles."""
+    velocidad_nudos  = req.velocidad_nudos   or 10.0
+    consumo_hora     = req.consumo_hora       or 20.0
+    autonomia_horas  = req.autonomia_horas    or 24.0
+    capacidad_bodega = req.capacidad_bodega   or 15.0
+    anio_fabricacion = req.anio_fabricacion   or 2015
+
+    errores_emb = []
+    if not (1.0 <= velocidad_nudos <= 40.0):
+        errores_emb.append(f"velocidad_nudos debe estar entre 1 y 40 (recibido: {velocidad_nudos})")
+    if not (1.0 <= consumo_hora <= 500.0):
+        errores_emb.append(f"consumo_hora debe estar entre 1 y 500 L/h (recibido: {consumo_hora})")
+    if not (2.0 <= autonomia_horas <= 240.0):
+        errores_emb.append(f"autonomia_horas debe estar entre 2 y 240 h (recibido: {autonomia_horas})")
+    if not (0.5 <= capacidad_bodega <= 500.0):
+        errores_emb.append(f"capacidad_bodega debe estar entre 0.5 y 500 TM (recibido: {capacidad_bodega})")
+    if not (1950 <= anio_fabricacion <= datetime.now().year):
+        errores_emb.append(f"anio_fabricacion debe estar entre 1950 y {datetime.now().year}")
+    if errores_emb:
+        raise HTTPException(status_code=422, detail={"errores_embarcacion": errores_emb})
+
+    return {
+        "velocidad_promedio": velocidad_nudos,
+        "consumo_hora":       consumo_hora,
+        "autonomia_horas":    autonomia_horas,
+        "capacidad_bodega":   capacidad_bodega,
+        "anio_fabricacion":   anio_fabricacion,
+        "tripulacion_max":    req.tripulacion or 6,
+    }
 
 
 # --- ENDPOINTS ---
@@ -256,37 +315,12 @@ async def post_ruta_optima(
     especie = _validar_especie(req.especie)
 
     # 3. Construir y validar perfil de embarcación
-    velocidad_nudos  = req.velocidad_nudos   or 10.0
-    consumo_hora     = req.consumo_hora       or 20.0
-    autonomia_horas  = req.autonomia_horas    or 24.0
-    capacidad_bodega = req.capacidad_bodega   or 15.0
-    anio_fabricacion = req.anio_fabricacion   or 2015
-
-    errores_emb = []
-    if not (1.0 <= velocidad_nudos <= 40.0):
-        errores_emb.append(f"velocidad_nudos debe estar entre 1 y 40 (recibido: {velocidad_nudos})")
-    if not (1.0 <= consumo_hora <= 500.0):
-        errores_emb.append(f"consumo_hora debe estar entre 1 y 500 L/h (recibido: {consumo_hora})")
-    if not (2.0 <= autonomia_horas <= 240.0):
-        errores_emb.append(f"autonomia_horas debe estar entre 2 y 240 h (recibido: {autonomia_horas})")
-    if not (0.5 <= capacidad_bodega <= 500.0):
-        errores_emb.append(f"capacidad_bodega debe estar entre 0.5 y 500 TM (recibido: {capacidad_bodega})")
-    if not (1950 <= anio_fabricacion <= datetime.now().year):
-        errores_emb.append(f"anio_fabricacion debe estar entre 1950 y {datetime.now().year}")
-    if errores_emb:
-        raise HTTPException(status_code=422, detail={"errores_embarcacion": errores_emb})
-
-    embarcacion = {
-        "velocidad_promedio": velocidad_nudos,
-        "consumo_hora":       consumo_hora,
-        "autonomia_horas":    autonomia_horas,
-        "capacidad_bodega":   capacidad_bodega,
-        "anio_fabricacion":   anio_fabricacion,
-        "tripulacion_max":    req.tripulacion or 6,
-    }
+    embarcacion = _perfil_embarcacion(req)
+    capacidad_bodega = embarcacion["capacidad_bodega"]
 
     combustible_pct = max(0.1, min(1.0, req.combustible_pct))
     await _validar_embarcacion_propia(db, req.id_embarcacion, usuario)
+    await db.commit()   # libera la conexión: el cálculo espera varios segundos a otros servicios
 
     try:
         # 4. Obtener clima en el puerto de salida
@@ -416,15 +450,9 @@ async def post_rutas_comparadas(
 
     especie = _validar_especie(req.especie)
 
-    embarcacion = {
-        "velocidad_promedio": req.velocidad_nudos   or 10.0,
-        "consumo_hora":       req.consumo_hora       or 20.0,
-        "autonomia_horas":    req.autonomia_horas    or 24.0,
-        "capacidad_bodega":   req.capacidad_bodega   or 15.0,
-        "anio_fabricacion":   req.anio_fabricacion   or 2015,
-        "tripulacion_max":    req.tripulacion        or 6,
-    }
+    embarcacion = _perfil_embarcacion(req)
     combustible_pct = max(0.1, min(1.0, req.combustible_pct))
+    await db.commit()   # libera la conexión durante el cálculo
 
     try:
         clima = await obtener_condiciones_mar(puerto["lat"], puerto["lon"])
@@ -514,22 +542,36 @@ async def ml_estado():
         raise HTTPException(status_code=500, detail="Error al consultar estado del modelo")
 
 
+def _telefono_valido(v: Optional[str]) -> Optional[str]:
+    # Vacío = borrar el número. Un contacto mal escrito haría fallar el SOS.
+    if v and not re.fullmatch(r"\+?(?:[\s-]?\d){9,15}", v):
+        raise ValueError("El teléfono debe tener entre 9 y 15 dígitos, con código de país")
+    return v
+
+Telefono = Annotated[Optional[_texto(20)], AfterValidator(_telefono_valido)]
+
+
 class LoginRequest(BaseModel):
-    username: str
-    password: str
+    username: str = Field(max_length=200)
+    password: str = Field(max_length=200)
 
 class RegistroRequest(BaseModel):
-    username:        str
-    password:        str
-    nombre_completo: str
+    username:        _texto(50, 3)
+    password:        str = Field(min_length=6, max_length=200)
+    nombre_completo: _texto(100, 1)
+    telefono:        Telefono = None
 
 
 @router.post("/auth/login")
 @limiter.limit("10/minute")
 async def login(request: Request, req: LoginRequest, db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(Usuario).where(Usuario.username == req.username))
-    user = result.scalar_one_or_none()
-    if not user or not auth.verificar_password(req.password, user.password_hash):
+    # El teclado del celular suele añadir un espacio al final del usuario
+    user = await db.scalar(
+        select(Usuario).where(Usuario.username.in_({req.username, req.username.strip()}))
+        .order_by((Usuario.username == req.username).desc()).limit(1)
+    )
+    # bcrypt es lento a propósito: en otro hilo no detiene a los demás usuarios
+    if not user or not await asyncio.to_thread(auth.verificar_password, req.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Credenciales incorrectas")
 
     token = auth.crear_access_token({"sub": user.username})
@@ -552,13 +594,16 @@ async def registro(request: Request, req: RegistroRequest, db: AsyncSession = De
 
     nuevo = Usuario(
         username        = req.username,
-        password_hash   = auth.encriptar_password(req.password),
+        password_hash   = await asyncio.to_thread(auth.encriptar_password, req.password),
         nombre_completo = req.nombre_completo,
         rol             = "PESCADOR",
+        telefono        = req.telefono or None,
     )
     db.add(nuevo)
-    await db.commit()
-    await db.refresh(nuevo)
+    try:
+        await db.commit()
+    except IntegrityError:   # otro registro con el mismo nombre en el mismo instante
+        raise HTTPException(status_code=400, detail="El usuario ya existe")
 
     token = auth.crear_access_token({"sub": nuevo.username})
     return {
@@ -638,15 +683,15 @@ async def get_historial_pendientes(
 
 # --- EMBARCACIONES ---
 class EmbarcacionCreate(BaseModel):
-    nombre:            str
-    capacidad_bodega:  float
-    velocidad_promedio: float = 10.0
-    consumo_hora:      float = 20.0
-    autonomia_horas:   float = 24.0
-    tipo_motor:        str = "DIESEL"
-    material_casco:    str = "FIBRA"
-    tripulacion_max:   int = 6
-    anio_fabricacion:  int = 2015
+    nombre:            _texto(100, 1)
+    capacidad_bodega:  Bodega
+    velocidad_promedio: Velocidad = 10.0
+    consumo_hora:      Consumo = 20.0
+    autonomia_horas:   Autonomia = 24.0
+    tipo_motor:        _texto(50) = "DIESEL"
+    material_casco:    _texto(50) = "FIBRA"
+    tripulacion_max:   Tripulacion = 6
+    anio_fabricacion:  Anio = 2015
 
 @router.get("/embarcaciones")
 async def get_embarcaciones(
@@ -697,19 +742,18 @@ async def crear_embarcacion(
     )
     db.add(barco)
     await db.commit()
-    await db.refresh(barco)
     return {"id_embarcacion": barco.id_embarcacion, "nombre": barco.nombre}
 
 class EmbarcacionUpdate(BaseModel):
-    nombre:             Optional[str]   = None
-    capacidad_bodega:   Optional[float] = None
-    velocidad_promedio: Optional[float] = None
-    consumo_hora:       Optional[float] = None
-    autonomia_horas:    Optional[float] = None
-    tipo_motor:         Optional[str]   = None
-    material_casco:     Optional[str]   = None
-    tripulacion_max:    Optional[int]   = None
-    anio_fabricacion:   Optional[int]   = None
+    nombre:             Optional[_texto(100, 1)] = None
+    capacidad_bodega:   Optional[Bodega]      = None
+    velocidad_promedio: Optional[Velocidad]   = None
+    consumo_hora:       Optional[Consumo]     = None
+    autonomia_horas:    Optional[Autonomia]   = None
+    tipo_motor:         Optional[_texto(50)]  = None
+    material_casco:     Optional[_texto(50)]  = None
+    tripulacion_max:    Optional[Tripulacion] = None
+    anio_fabricacion:   Optional[Anio]        = None
 
 @router.patch("/embarcaciones/{id_embarcacion}")
 async def actualizar_embarcacion(
@@ -733,7 +777,6 @@ async def actualizar_embarcacion(
         setattr(barco, field, value)
 
     await db.commit()
-    await db.refresh(barco)
     return {"mensaje": "Embarcación actualizada", "id_embarcacion": barco.id_embarcacion}
 
 
@@ -743,7 +786,7 @@ async def eliminar_embarcacion(
     current_user: Usuario = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """Deletes a vessel. Only the owner can delete it."""
+    """Elimina una embarcación propia y sus mantenimientos. Sus rutas y capturas se conservan."""
     result = await db.execute(
         select(Embarcacion).where(
             Embarcacion.id_embarcacion == id_embarcacion,
@@ -754,6 +797,13 @@ async def eliminar_embarcacion(
     if not barco:
         raise HTTPException(status_code=404, detail="Embarcación no encontrada")
 
+    await db.execute(
+        update(HistorialRuta).where(HistorialRuta.id_embarcacion == id_embarcacion)
+        .values(id_embarcacion=None, id_usuario=current_user.id_usuario)
+    )
+    for modelo in (BitacoraCapturas, PlanViaje):
+        await db.execute(update(modelo).where(modelo.id_embarcacion == id_embarcacion).values(id_embarcacion=None))
+    await db.execute(delete(Mantenimiento).where(Mantenimiento.id_embarcacion == id_embarcacion))
     await db.delete(barco)
     await db.commit()
     return {"mensaje": "Embarcación eliminada", "id_embarcacion": id_embarcacion}
@@ -891,7 +941,7 @@ async def get_estadisticas(
 
 
 class EstadoUpdate(BaseModel):
-    estado: str
+    estado: Literal["EN_PUERTO", "EN_MAR", "MANTENIMIENTO"]
 
 @router.patch("/embarcaciones/{id_embarcacion}/estado")
 async def cambiar_estado_embarcacion(
@@ -917,8 +967,21 @@ async def cambiar_estado_embarcacion(
 
 class AvistamientoCreate(BaseModel):
     especie:     str
-    zona:        str
-    descripcion: str
+    zona:        _texto(100, 1)
+    descripcion: _texto(500, 1)
+
+
+def _avistamiento_a_dict(a: Avistamiento) -> dict:
+    return {
+        "id":          a.id,
+        "especie":     a.especie,
+        "zona":        a.zona,
+        "descripcion": a.descripcion,
+        "fecha":       a.fecha.isoformat() if a.fecha else None,
+        "votos":       a.votos,
+        "foto_url":    a.foto_url,
+        "id_usuario":  a.id_usuario,
+    }
 
 @router.get("/avistamientos")
 async def get_avistamientos(db: AsyncSession = Depends(get_db)):
@@ -926,19 +989,7 @@ async def get_avistamientos(db: AsyncSession = Depends(get_db)):
     result = await db.execute(
         select(Avistamiento).order_by(Avistamiento.fecha.desc()).limit(50)
     )
-    items = result.scalars().all()
-    return [
-        {
-            "id":          a.id,
-            "especie":     a.especie,
-            "zona":        a.zona,
-            "descripcion": a.descripcion,
-            "fecha":       a.fecha.isoformat() if a.fecha else None,
-            "votos":       a.votos,
-            "foto_url":    a.foto_url,
-        }
-        for a in items
-    ]
+    return [_avistamiento_a_dict(a) for a in result.scalars().all()]
 
 @router.post("/avistamientos")
 async def crear_avistamiento(
@@ -948,22 +999,40 @@ async def crear_avistamiento(
 ):
     """Publica un nuevo avistamiento de cardumen."""
     nuevo = Avistamiento(
-        especie     = req.especie,
+        especie     = _validar_especie(req.especie),
         zona        = req.zona,
         descripcion = req.descripcion,
         id_usuario  = current_user.id_usuario,
     )
     db.add(nuevo)
     await db.commit()
-    await db.refresh(nuevo)
-    return {
-        "id":          nuevo.id,
-        "especie":     nuevo.especie,
-        "zona":        nuevo.zona,
-        "descripcion": nuevo.descripcion,
-        "fecha":       nuevo.fecha.isoformat() if nuevo.fecha else None,
-        "votos":       nuevo.votos,
-    }
+    return _avistamiento_a_dict(nuevo)
+
+
+@router.delete("/avistamientos/{id_avistamiento}")
+async def eliminar_avistamiento(
+    id_avistamiento: int,
+    current_user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Elimina un avistamiento propio, con su foto y sus votos."""
+    borrado = await db.execute(delete(Avistamiento).where(
+        Avistamiento.id == id_avistamiento, Avistamiento.id_usuario == current_user.id_usuario
+    ))
+    if not borrado.rowcount:
+        raise HTTPException(status_code=404, detail="Avistamiento no encontrado")
+    await db.commit()
+    return {"mensaje": "Avistamiento eliminado", "id": id_avistamiento}
+
+
+@router.get("/avistamientos/{id_avistamiento}/foto")
+async def get_foto_avistamiento(id_avistamiento: int, db: AsyncSession = Depends(get_db)):
+    foto = await db.get(FotoAvistamiento, id_avistamiento)
+    if not foto:
+        raise HTTPException(status_code=404, detail="Foto no encontrada")
+    return Response(foto.contenido, media_type=foto.tipo, headers={
+        "Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff",
+    })
 
 @router.patch("/avistamientos/{id_avistamiento}/votar")
 @limiter.limit("10/minute")
@@ -989,22 +1058,24 @@ async def votar_avistamiento(
     )
     if voto.rowcount == 0:
         raise HTTPException(status_code=400, detail="Ya marcaste este avistamiento como útil")
-    item.votos += 1
+    item.votos = Avistamiento.votos + 1   # lo suma la base: dos votos a la vez cuentan los dos
+    await db.flush()
+    await db.refresh(item, ["votos"])
     await db.commit()
     return {"id": item.id, "votos": item.votos}
 
 
 # --- PLANES DE VIAJE ---
 class PlanCreate(BaseModel):
-    nombre_viaje:    str
+    nombre_viaje:    _texto(200, 1)
     puerto_id:       str
     especie:         str
     fecha_salida:    str
-    hora_salida:     str = "06:00"
+    hora_salida:     str = Field("06:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     id_embarcacion:  Optional[str] = None
-    combustible_pct: float = 0.9
-    notas:           Optional[str] = None
-    condiciones_json: Optional[str] = None
+    combustible_pct: float = Field(0.9, ge=0, le=1)
+    notas:           Optional[_texto(500)] = None
+    condiciones_json: Optional[str] = Field(None, max_length=2000)
 
     @field_validator("fecha_salida")
     @classmethod
@@ -1056,13 +1127,16 @@ async def crear_plan(
     db: AsyncSession = Depends(get_db)
 ):
     """Crea un nuevo plan de viaje."""
+    if not get_puerto(req.puerto_id):
+        raise HTTPException(status_code=404, detail=f"Puerto '{req.puerto_id}' no encontrado.")
+    await _validar_embarcacion_propia(db, req.id_embarcacion, current_user)
     nuevo = PlanViaje(
         nombre_viaje     = req.nombre_viaje,
         puerto_id        = req.puerto_id,
-        especie          = req.especie,
+        especie          = _validar_especie(req.especie),
         fecha_salida     = req.fecha_salida,
         hora_salida      = req.hora_salida,
-        id_embarcacion   = req.id_embarcacion,
+        id_embarcacion   = req.id_embarcacion or None,
         combustible_pct  = req.combustible_pct,
         notas            = req.notas,
         condiciones_json = req.condiciones_json,
@@ -1070,7 +1144,6 @@ async def crear_plan(
     )
     db.add(nuevo)
     await db.commit()
-    await db.refresh(nuevo)
     return _plan_to_dict(nuevo)
 
 @router.patch("/planes/{id_plan}/estado")
@@ -1117,13 +1190,17 @@ async def eliminar_plan(
 
 # --- MANTENIMIENTOS ---
 class MantenimientoCreate(BaseModel):
-    id_embarcacion:   str
-    nombre_embarcacion: Optional[str] = None
-    fecha:            str
-    tipo:             str = "PREVENTIVO"
-    descripcion:      str
-    costo:            float = 0.0
-    proxima_revision: Optional[str] = None
+    id_embarcacion:   str = Field(min_length=1)
+    fecha:            date
+    tipo:             _texto(50) = "PREVENTIVO"
+    descripcion:      _texto(500, 1)
+    costo:            float = Field(0.0, ge=0, le=100_000_000)
+    proxima_revision: Optional[date] = None
+
+    @field_validator("proxima_revision", mode="before")
+    @classmethod
+    def _vacio_es_sin_fecha(cls, v):
+        return v or None   # el formulario envía '' si no se eligió fecha
 
 @router.get("/mantenimientos")
 async def get_mantenimientos(
@@ -1158,19 +1235,20 @@ async def crear_mantenimiento(
     db: AsyncSession = Depends(get_db)
 ):
     """Registra un nuevo mantenimiento para una embarcación."""
+    await _validar_embarcacion_propia(db, req.id_embarcacion, current_user)
+    barco = await db.get(Embarcacion, req.id_embarcacion)   # ya cargado: no vuelve a consultar
     nuevo = Mantenimiento(
         id_embarcacion     = req.id_embarcacion,
-        nombre_embarcacion = req.nombre_embarcacion,
-        fecha              = req.fecha,
+        nombre_embarcacion = barco.nombre,
+        fecha              = req.fecha.isoformat(),
         tipo               = req.tipo,
         descripcion        = req.descripcion,
         costo              = req.costo,
-        proxima_revision   = req.proxima_revision,
+        proxima_revision   = req.proxima_revision.isoformat() if req.proxima_revision else None,
         id_usuario         = current_user.id_usuario,
     )
     db.add(nuevo)
     await db.commit()
-    await db.refresh(nuevo)
     return {"id": nuevo.id, "mensaje": "Mantenimiento registrado"}
 
 @router.delete("/mantenimientos/{id_mant}")
@@ -1196,21 +1274,13 @@ async def eliminar_mantenimiento(
 
 # --- PERFIL EXTENDIDO ---
 class PerfilUpdate(BaseModel):
-    zona_habitual:    Optional[str]   = None
-    tipo_pescador:    Optional[str]   = None
-    anos_experiencia: Optional[int]   = None
-    licencia_pesca:   Optional[str]   = None
-    telefono:         Optional[str]   = None
-    contacto_emergencia: Optional[str] = None
+    zona_habitual:    Optional[_texto(20)]  = None
+    tipo_pescador:    Optional[_texto(50)]  = None
+    anos_experiencia: Optional[int]   = Field(None, ge=0, le=80)
+    licencia_pesca:   Optional[_texto(100)] = None
+    telefono:         Telefono        = None
+    contacto_emergencia: Telefono     = None
     avisos_whatsapp:  Optional[bool]  = None
-
-    @field_validator("telefono", "contacto_emergencia")
-    @classmethod
-    def _telefono_valido(cls, v: Optional[str]) -> Optional[str]:
-        # Vacío = borrar el número. Un contacto mal escrito haría fallar el SOS.
-        if v and not re.fullmatch(r"\+?(?:[\s-]?\d){9,15}", v.strip()):
-            raise ValueError("El teléfono debe tener entre 9 y 15 dígitos, con código de país")
-        return v.strip() if v else v
 
 @router.get("/perfil")
 async def get_perfil(
@@ -1250,64 +1320,58 @@ async def actualizar_perfil(
 @router.get("/rankings")
 async def get_rankings(db: AsyncSession = Depends(get_db)):
     """Top pescadores por captura real total, rutas y km navegados."""
-    result = await db.execute(
-        select(HistorialRuta, Usuario)
-        .join(Embarcacion, HistorialRuta.id_embarcacion == Embarcacion.id_embarcacion, isouter=True)
-        .join(Usuario, Embarcacion.owner_id == Usuario.id_usuario, isouter=True)
+    total = sqlfunc.sum(HistorialRuta.captura_real_tm)
+    filas = await db.execute(
+        select(
+            Usuario.id_usuario, Usuario.nombre_completo, total,
+            sqlfunc.count(), sqlfunc.coalesce(sqlfunc.sum(HistorialRuta.distancia_total_km), 0),
+            sqlfunc.max(HistorialRuta.captura_real_tm),
+        )
+        .join(Usuario, HistorialRuta.id_usuario == Usuario.id_usuario)
         .where(HistorialRuta.captura_real_tm.isnot(None))
+        .group_by(Usuario.id_usuario, Usuario.nombre_completo)
+        .order_by(total.desc())
+        .limit(10)
     )
-    rows = result.all()
-
-    stats: dict = {}
-    for ruta, usuario in rows:
-        uid = usuario.id_usuario if usuario else 0
-        nombre = usuario.nombre_completo if usuario else "Anónimo"
-        if uid not in stats:
-            stats[uid] = {
-                "id_usuario":      uid,
-                "nombre":          nombre,
-                "total_capturas":  0.0,
-                "total_rutas":     0,
-                "total_km":        0.0,
-                "mejor_captura":   0.0,
-            }
-        stats[uid]["total_capturas"] += ruta.captura_real_tm or 0
-        stats[uid]["total_rutas"]    += 1
-        stats[uid]["total_km"]       += ruta.distancia_total_km or 0
-        if (ruta.captura_real_tm or 0) > stats[uid]["mejor_captura"]:
-            stats[uid]["mejor_captura"] = ruta.captura_real_tm or 0
-
-    ranking = sorted(stats.values(), key=lambda x: x["total_capturas"], reverse=True)[:10]
-    for i, r in enumerate(ranking):
-        r["posicion"] = i + 1
-        r["total_capturas"] = round(r["total_capturas"], 2)
-        r["total_km"]       = round(r["total_km"], 1)
-
-    return {"ranking": ranking}
+    return {"ranking": [
+        {
+            "posicion":       i,
+            "id_usuario":     id_usuario,
+            "nombre":         nombre,
+            "total_capturas": round(captura, 2),
+            "total_rutas":    rutas,
+            "total_km":       round(km, 1),
+            "mejor_captura":  mejor,
+        }
+        for i, (id_usuario, nombre, captura, rutas, km, mejor) in enumerate(filas.all(), 1)
+    ]}
 
 
 # --- CHAT / MENSAJES COMUNIDAD ---
 class MensajeCreate(BaseModel):
-    texto: str
-    tipo:  str = "GENERAL"   # GENERAL | ALERTA | PREGUNTA | OFERTA
+    texto: _texto(500, 1)
+    tipo:  Literal["GENERAL", "ALERTA", "PREGUNTA", "OFERTA"] = "GENERAL"
+
+
+def _mensaje_a_dict(m: MensajeComunidad) -> dict:
+    return {
+        "id":         m.id,
+        "texto":      m.texto,
+        "tipo":       m.tipo,
+        "autor":      m.autor,
+        "id_usuario": m.id_usuario,
+        "fecha":      m.fecha.isoformat() if m.fecha else None,
+    }
+
+
+async def _ultimos_mensajes(db: AsyncSession) -> list[dict]:
+    result = await db.execute(select(MensajeComunidad).order_by(MensajeComunidad.fecha.desc()).limit(50))
+    return [_mensaje_a_dict(m) for m in reversed(result.scalars().all())]
 
 @router.get("/mensajes")
 async def get_mensajes(db: AsyncSession = Depends(get_db)):
     """Últimos 50 mensajes del chat comunitario."""
-    result = await db.execute(
-        select(MensajeComunidad).order_by(MensajeComunidad.fecha.desc()).limit(50)
-    )
-    items = result.scalars().all()
-    return [
-        {
-            "id":     m.id,
-            "texto":  m.texto,
-            "tipo":   m.tipo,
-            "autor":  m.autor,
-            "fecha":  m.fecha.isoformat() if m.fecha else None,
-        }
-        for m in reversed(items)
-    ]
+    return await _ultimos_mensajes(db)
 
 @router.post("/mensajes")
 @limiter.limit("10/minute")
@@ -1319,52 +1383,50 @@ async def crear_mensaje(
 ):
     """Publica un mensaje en el chat comunitario."""
     nuevo = MensajeComunidad(
-        texto      = req.texto.strip()[:500],
+        texto      = req.texto,
         tipo       = req.tipo,
         autor      = current_user.nombre_completo or current_user.username,
         id_usuario = current_user.id_usuario,
     )
     db.add(nuevo)
     await db.commit()
-    await db.refresh(nuevo)
-    payload = {
-        "id":    nuevo.id,
-        "texto": nuevo.texto,
-        "tipo":  nuevo.tipo,
-        "autor": nuevo.autor,
-        "fecha": nuevo.fecha.isoformat() if nuevo.fecha else None,
-    }
+    payload = _mensaje_a_dict(nuevo)
     # Difundir a todos los clientes WebSocket conectados
     await chat_manager.broadcast({"type": "mensaje", **payload})
     return payload
 
 
+@router.delete("/mensajes/{id_mensaje}")
+async def eliminar_mensaje(
+    id_mensaje: int,
+    current_user: Usuario = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Elimina un mensaje propio y lo quita de los chats abiertos."""
+    borrado = await db.execute(delete(MensajeComunidad).where(
+        MensajeComunidad.id == id_mensaje, MensajeComunidad.id_usuario == current_user.id_usuario
+    ))
+    if not borrado.rowcount:
+        raise HTTPException(status_code=404, detail="Mensaje no encontrado")
+    await db.commit()
+    await chat_manager.broadcast({"type": "borrado", "id": id_mensaje})
+    return {"mensaje": "Mensaje eliminado", "id": id_mensaje}
+
+
 # --- WEBSOCKET CHAT EN TIEMPO REAL ---
 
 @router.websocket("/ws/chat")
-async def websocket_chat(websocket: WebSocket, db: AsyncSession = Depends(get_db)):
+async def websocket_chat(websocket: WebSocket):
     """
     WebSocket para el chat comunitario en tiempo real.
     Al conectar envía el historial reciente. Luego emite nuevos mensajes vía broadcast.
     """
     await chat_manager.connect(websocket)
     try:
-        # Enviar historial al conectar
-        result = await db.execute(
-            select(MensajeComunidad).order_by(MensajeComunidad.fecha.desc()).limit(30)
-        )
-        msgs = list(reversed(result.scalars().all()))
-        await websocket.send_json({
-            "type": "history",
-            "mensajes": [
-                {
-                    "id":    m.id, "texto": m.texto,
-                    "tipo":  m.tipo, "autor": m.autor,
-                    "fecha": m.fecha.isoformat() if m.fecha else None,
-                }
-                for m in msgs
-            ],
-        })
+        # Sesión propia y corta: con Depends(get_db) cada chat abierto retendría una conexión a la base
+        async with AsyncSessionLocal() as db:
+            mensajes = await _ultimos_mensajes(db)
+        await websocket.send_json({"type": "history", "mensajes": mensajes})
         # Mantener conexión viva — escuchar pings
         while True:
             data = await websocket.receive_json()
@@ -1414,62 +1476,34 @@ async def get_vedas(
 @router.post("/avistamientos/con-foto")
 async def crear_avistamiento_con_foto(
     especie:     str        = Form(...),
-    zona:        str        = Form(...),
-    descripcion: str        = Form(...),
+    zona:        _texto(100, 1) = Form(...),
+    descripcion: _texto(500, 1) = Form(...),
     foto:        UploadFile = File(None),
     current_user: Usuario   = Depends(get_current_user),
     db: AsyncSession        = Depends(get_db),
 ):
-    """
-    Publica un avistamiento con foto opcional (JPEG/PNG/WebP, máx 5 MB).
-    Usa multipart/form-data.
-
-    ⚠️  STORAGE EFÍMERO EN RENDER.COM ⚠️
-    Las fotos se guardan en disco local (`uploads/avistamientos/`).
-    En Render.com el filesystem es efímero — las fotos se pierden en cada deploy.
-    Para producción, migrar a Cloudinary o S3:
-      1. pip install cloudinary
-      2. Configurar CLOUDINARY_URL en .env
-      3. Reemplazar `ruta.write_bytes(contenido)` por cloudinary.uploader.upload(contenido)
-      4. Usar la URL devuelta por Cloudinary como foto_url
-    Ver: https://cloudinary.com/documentation/python_quickstart
-    """
-    foto_url = None
-    if foto and foto.filename:
-        content_type = foto.content_type or ""
-        if content_type not in ALLOWED_IMG_TYPES:
-            raise HTTPException(status_code=400, detail="Formato de imagen no permitido. Usa JPEG, PNG o WebP.")
-        contenido = await foto.read(MAX_IMG_BYTES + 1)
-        if len(contenido) > MAX_IMG_BYTES:
-            raise HTTPException(status_code=400, detail="La imagen supera el límite de 5 MB.")
-        # La extensión sale del contenido real, nunca del nombre que envía el cliente
-        ext = _extension_imagen(contenido)
-        if ext is None:
-            raise HTTPException(status_code=400, detail="El archivo no es una imagen válida.")
-        nombre   = f"{uuid.uuid4().hex}{ext}"
-        ruta     = UPLOADS_DIR / nombre
-        ruta.write_bytes(contenido)
-        foto_url = f"/uploads/avistamientos/{nombre}"
+    """Publica un avistamiento con foto opcional (JPEG, PNG, WebP o GIF, máx. 2 MB). Usa multipart/form-data."""
+    contenido = await foto.read(MAX_IMG_BYTES + 1) if foto and foto.filename else None
+    if contenido is not None and len(contenido) > MAX_IMG_BYTES:
+        raise HTTPException(status_code=400, detail="La imagen supera el límite de 2 MB.")
+    # El tipo sale del contenido real, nunca de lo que declara el cliente
+    tipo = _tipo_imagen(contenido) if contenido is not None else None
+    if contenido is not None and tipo is None:
+        raise HTTPException(status_code=400, detail="El archivo no es una imagen válida.")
 
     nuevo = Avistamiento(
-        especie     = especie,
+        especie     = _validar_especie(especie),
         zona        = zona,
-        descripcion = descripcion[:500],
+        descripcion = descripcion,
         id_usuario  = current_user.id_usuario,
-        foto_url    = foto_url,
     )
     db.add(nuevo)
+    if tipo:
+        await db.flush()   # asigna el id que usa la dirección de la foto
+        nuevo.foto_url = f"/api/v2/avistamientos/{nuevo.id}/foto"
+        db.add(FotoAvistamiento(id_avistamiento=nuevo.id, contenido=contenido, tipo=tipo))
     await db.commit()
-    await db.refresh(nuevo)
-    return {
-        "id":          nuevo.id,
-        "especie":     nuevo.especie,
-        "zona":        nuevo.zona,
-        "descripcion": nuevo.descripcion,
-        "fecha":       nuevo.fecha.isoformat() if nuevo.fecha else None,
-        "votos":       nuevo.votos,
-        "foto_url":    nuevo.foto_url,
-    }
+    return _avistamiento_a_dict(nuevo)
 
 
 # --- FISHSCORE TENDENCIA ---
@@ -1490,10 +1524,10 @@ async def get_fishscore_tendencia(
             HistorialRuta.especie_objetivo == especie.upper(),
             HistorialRuta.fish_score_promedio.isnot(None),
         )
-        .order_by(HistorialRuta.fecha_calculo.asc())
+        .order_by(HistorialRuta.fecha_calculo.desc())
         .limit(limite)
     )
-    rutas = result.scalars().all()
+    rutas = result.scalars().all()[::-1]   # los más recientes, en orden cronológico
 
     puntos = [
         {
@@ -1562,8 +1596,8 @@ async def get_aviso_manana(puerto_id: str = Query(...)):
 class FlotaOptimaRequest(BaseModel):
     id_puerto:        str
     especie:          str           = "ANCHOVETA"
-    combustible_pct:  float         = 1.0
-    id_embarcaciones: List[str]     # IDs de las embarcaciones a optimizar juntas
+    combustible_pct:  float         = Field(1.0, allow_inf_nan=False)
+    id_embarcaciones: List[str]     = Field(min_length=1, max_length=50)     # IDs de las embarcaciones a optimizar juntas
     top_zonas:        int           = Field(5, ge=1, le=MAX_PARADAS)   # zonas por barco
     fecha:            Optional[date] = None
 
@@ -1601,6 +1635,7 @@ async def optimizar_flota(
     barcos = result.scalars().all()
     if not barcos:
         raise HTTPException(status_code=404, detail="No se encontraron embarcaciones del usuario.")
+    await db.commit()   # libera la conexión durante el cálculo
 
     try:
         clima = await obtener_condiciones_mar(puerto["lat"], puerto["lon"])
@@ -1737,8 +1772,8 @@ async def get_condiciones_cached(
 # ═══════════════════════════════════════════════════════════════════
 
 class SOSRequest(BaseModel):
-    lat:     float
-    lon:     float
+    lat:     float = Field(ge=-90, le=90)
+    lon:     float = Field(ge=-180, le=180)
     mensaje: Optional[str] = None
 
 @router.post("/sos")
@@ -1807,14 +1842,14 @@ async def enviar_sos(
 class BitacoraCreate(BaseModel):
     especie:        str
     kilos:          float = Field(ge=0, le=1_000_000)   # 0 = salida sin captura
-    id_ruta:        Optional[int]   = None   # ruta calculada de la que se regresa
-    lat:            Optional[float] = None
-    lon:            Optional[float] = None
-    zona_nombre:    Optional[str]   = None
-    precio_kg:      Optional[float] = None
-    condicion_mar:  Optional[str]   = None   # BUENO / REGULAR / MALO
+    id_ruta:        Optional[IdFila] = None   # ruta calculada de la que se regresa
+    lat:            Optional[float] = Field(None, ge=-90, le=90)
+    lon:            Optional[float] = Field(None, ge=-180, le=180)
+    zona_nombre:    Optional[_texto(100)] = None
+    precio_kg:      Optional[float] = Field(None, ge=0, le=100_000)
+    condicion_mar:  Optional[_texto(20)] = None   # BUENO / REGULAR / MALO
     id_embarcacion: Optional[str]   = None
-    notas:          Optional[str]   = None
+    notas:          Optional[_texto(500)] = None
 
 @router.get("/bitacora")
 async def get_bitacora(
@@ -1825,7 +1860,6 @@ async def get_bitacora(
     db: AsyncSession        = Depends(get_db),
 ):
     """Historial de capturas del usuario. Paginado, filtrable por especie."""
-    from models import BitacoraCapturas
     q = (
         select(BitacoraCapturas)
         .where(BitacoraCapturas.id_usuario == current_user.id_usuario)
@@ -1875,7 +1909,6 @@ async def crear_entrada_bitacora(
     Registra una captura. Con 'id_ruta' también cierra esa ruta: su captura real
     alimenta los reportes y las próximas estimaciones. Repetirla corrige la entrada anterior.
     """
-    from models import BitacoraCapturas
     especie, id_embarcacion = _validar_especie(req.especie), req.id_embarcacion
     if req.id_ruta is not None:
         ruta = (await db.execute(
@@ -1896,7 +1929,6 @@ async def crear_entrada_bitacora(
     for campo, valor in datos.items():
         setattr(nueva, campo, valor)
     await db.commit()
-    await db.refresh(nueva)
     return {
         "id":            nueva.id,
         "especie":       nueva.especie,
@@ -1914,7 +1946,6 @@ async def eliminar_entrada_bitacora(
     db: AsyncSession      = Depends(get_db),
 ):
     """Elimina una entrada de la bitácora propia."""
-    from models import BitacoraCapturas
     result = await db.execute(
         select(BitacoraCapturas).where(
             BitacoraCapturas.id == id_captura,
@@ -1939,7 +1970,6 @@ async def get_bitacora_resumen(
     db: AsyncSession      = Depends(get_db),
 ):
     """Resumen de capturas: total kg, ingresos, por especie, última semana."""
-    from models import BitacoraCapturas
     from datetime import timedelta
     result = await db.execute(
         select(BitacoraCapturas)
@@ -2004,16 +2034,7 @@ async def get_avistamientos_feed(
         "pagina":  pagina,
         "paginas": -(-total // limite),
         "avistamientos": [
-            {
-                "id":          a.id,
-                "especie":     a.especie,
-                "zona":        a.zona,
-                "descripcion": a.descripcion,
-                "fecha":       a.fecha.isoformat() if a.fecha else None,
-                "votos":       a.votos,
-                "foto_url":    a.foto_url,
-            }
-            for a in items
+            _avistamiento_a_dict(a) for a in items
         ],
     }
 
@@ -2023,8 +2044,8 @@ async def get_avistamientos_feed(
 # ═══════════════════════════════════════════════════════════════════
 
 class OnboardingData(BaseModel):
-    zona_habitual:    str
-    tipo_pescador:    Optional[str] = None
+    zona_habitual:    _texto(20, 1)
+    tipo_pescador:    Optional[_texto(50)] = None
     anos_experiencia: Optional[int] = Field(None, ge=0, le=80)
 
 @router.post("/onboarding/completar")

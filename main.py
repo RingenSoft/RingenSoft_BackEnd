@@ -2,15 +2,13 @@ import asyncio
 import os
 import logging
 from contextlib import asynccontextmanager
-from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.staticfiles import StaticFiles
-from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.util import get_remote_address
+from fastapi.responses import JSONResponse
+from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
-from api.routes_v2 import router as router_v2
+from api.routes_v2 import limiter, router as router_v2
 from database import engine, Base
 from services.ais_service import bucle_ais
 from services.avisos_service import bucle_avisos
@@ -18,19 +16,12 @@ from services.ocean_service import precargar_mapas
 import models
 import sqlalchemy
 
-# Directorio para fotos subidas por usuarios
-UPLOADS_DIR = Path("uploads/avistamientos")
-UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s — %(message)s",
 )
 
 logger = logging.getLogger(__name__)
-
-# Rate limiter (clave por IP)
-limiter = Limiter(key_func=get_remote_address)
 
 
 @asynccontextmanager
@@ -88,6 +79,17 @@ app = FastAPI(title="FishRoute Pro API", version="2.0.0", lifespan=lifespan)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
+
+@app.exception_handler(sqlalchemy.exc.DBAPIError)
+async def error_de_base(request: Request, exc: sqlalchemy.exc.DBAPIError):
+    """Un dato que la base no admite (número enorme, carácter nulo) es un 422, no un fallo del servidor."""
+    estado = getattr(exc.orig, "sqlstate", None) or ""
+    if estado.startswith("22") or "DataError" in str(exc.orig):
+        return JSONResponse({"detail": "Hay datos no válidos"}, status_code=422)
+    logger.error("Error de base de datos en %s %s", request.method, request.url.path, exc_info=exc)
+    return JSONResponse({"detail": "Error interno del servidor"}, status_code=500)
+
+
 # CORS dinámico — en producción usa solo el dominio de Vercel
 _raw_origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:4200")
 allowed_origins = [o.strip() for o in _raw_origins.split(",") if o.strip()]
@@ -102,9 +104,6 @@ app.add_middleware(
 )
 
 app.include_router(router_v2)
-
-# Servir archivos estáticos de uploads (fotos de avistamientos)
-app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
 
 @app.get("/")
 async def root():
